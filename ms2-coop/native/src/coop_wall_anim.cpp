@@ -239,8 +239,7 @@ bool IsTraversalAsset(const std::string& path) {
            path.find("Lute_Sit") != std::string::npos ||
            path.find("Lute_Stand") != std::string::npos ||
            path.find("Sitting") != std::string::npos ||
-           path.find("SitDown") != std::string::npos ||
-           path.find("StandUp") != std::string::npos;
+           path.find("SitDown") != std::string::npos;
 }
 
 // The montage an ability class plays: its first readable montage property.  The
