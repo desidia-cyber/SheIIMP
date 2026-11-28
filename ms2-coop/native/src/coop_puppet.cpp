@@ -1111,6 +1111,20 @@ void UpdateAnimation(double vx, double vy, double yaw, double now) {
         if (PlayMontage(PEER().montage, now)) return;
     }
 
+    // [R10-XFORM] Non-humanoid animal transformations (e.g. Sheep): never play humanoid
+    // AS_Shell_* locomotion, lute, or stance clips onto the animal skeleton (skeleton
+    // mismatch -> T-pose).
+    if (coop::fx_grabs::PeerTransformNonHumanoid()) {
+        if (PEER().hasMontage && PEER().montage.path.size() > 4) {
+            if (ue::UObject* seq = FindAsset(PEER().montage.path, true)) {
+                const std::string key = "xfm:" + PEER().montage.path;
+                if (P().animState != key) PlaySeq(key, seq, false);
+                SetRate(std::max(kMontageRateMin, PEER().montage.rate));
+            }
+        }
+        return;
+    }
+
     // [R10-LUTE] Standing lute play / duet uses an AnimBP linked layer
     // (ABPL_Locomotion_ADS_Lute_C) rather than an AnimMontage, so GetCurrentMontage()
     // is null on the player. Drive the puppet's lute-play sequence directly while the
@@ -1150,6 +1164,34 @@ void UpdateAnimation(double vx, double vy, double yaw, double now) {
             return;
         }
     }
+
+    // [R8-WALL] begin -- the friend is going through a gap (squeeze / traversal).
+    // A traversal segment is only referenced by its montage and the observer never
+    // plays that montage, so the asset can be absent here; playMontage then returns
+    // false and the code below would fall through to FALLING/LOCOMOTION -- the body
+    // walks or falls through the wall, which is the artefact this lane exists for.
+    // Hold the last traversal pose instead and ask for the asset.
+    if (coop::wall::PeerTraversal()) {
+        const std::string& full = PEER().montage.path;
+        if (full.size() > 4) {
+            if (ue::UObject* seq = FindAsset(full, true)) {
+                const std::string key = "w:" + full;
+                if (P().animState != key && PlaySeq(key, seq, false)) {
+                    P().animKind = "montage";
+                    net::Log("puppet traversal pose %s", Basename(full).c_str());
+                }
+                SetRate(1.0);
+            } else if (!P().missingAssets.Has("wall:" + full)) {
+                // the sequence is only referenced by its montage and we never play
+                // that montage here: say so once, and HOLD the pose below.
+                P().missingAssets.Add("wall:" + full);
+                net::Log("puppet traversal: segment not loaded here (%s), holding the pose",
+                         Basename(full).c_str());
+            }
+        }
+        return;
+    }
+    // [R8-WALL] end
 
     // [R10-STANCE] AnimBP-layer-driven states that have no AnimMontage:
     //   1. Falling / airborne (MOVE_Falling)
@@ -1225,47 +1267,6 @@ void UpdateAnimation(double vx, double vy, double yaw, double now) {
             return;
         }
     }
-
-    // [R10-XFORM] Non-humanoid animal transformations (e.g. Sheep): never play humanoid
-    // AS_Shell_* locomotion clips onto the animal skeleton (skeleton mismatch -> T-pose).
-    if (coop::fx_grabs::PeerTransformNonHumanoid()) {
-        if (PEER().hasMontage && PEER().montage.path.size() > 4) {
-            if (ue::UObject* seq = FindAsset(PEER().montage.path, true)) {
-                const std::string key = "xfm:" + PEER().montage.path;
-                if (P().animState != key) PlaySeq(key, seq, false);
-                SetRate(std::max(kMontageRateMin, PEER().montage.rate));
-            }
-        }
-        return;
-    }
-
-    // [R8-WALL] begin -- the friend is going through a gap (squeeze / traversal).
-    // A traversal segment is only referenced by its montage and the observer never
-    // plays that montage, so the asset can be absent here; playMontage then returns
-    // false and the code below would fall through to LOCOMOTION -- the body walks or
-    // slides through the wall in its idle/walk clip, which is the artefact this lane
-    // exists for.  Hold the last traversal pose instead and ask for the asset.
-    if (coop::wall::PeerTraversal()) {
-        const std::string& full = PEER().montage.path;
-        if (full.size() > 4) {
-            if (ue::UObject* seq = FindAsset(full, true)) {
-                const std::string key = "w:" + full;
-                if (P().animState != key && PlaySeq(key, seq, false)) {
-                    P().animKind = "montage";
-                    net::Log("puppet traversal pose %s", Basename(full).c_str());
-                }
-                SetRate(1.0);
-            } else if (!P().missingAssets.Has("wall:" + full)) {
-                // the sequence is only referenced by its montage and we never play
-                // that montage here: say so once, and HOLD the pose below.
-                P().missingAssets.Add("wall:" + full);
-                net::Log("puppet traversal: segment not loaded here (%s), holding the pose",
-                         Basename(full).c_str());
-            }
-        }
-        return;
-    }
-    // [R8-WALL] end
 
     const double speed = std::sqrt(vx * vx + vy * vy);
     std::string want = "idle";
