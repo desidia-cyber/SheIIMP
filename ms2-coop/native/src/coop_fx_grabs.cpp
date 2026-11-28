@@ -179,6 +179,7 @@ struct PairedActorLock {
     UObject* actor = nullptr;
     UObject* brain = nullptr;
     bool pausedAi = false;
+    double startedAt = 0.0;
     double until = 0.0;
 };
 
@@ -342,7 +343,10 @@ StanceState g_peerStance;
 double g_stanceClearUntil = 0.0;
 double g_peerStanceSeenAt = 0.0;
 bool g_localBlockHeld = false;
-bool g_stanceHooksInstalled = false;
+double g_localBlockPressedAt = 0.0;
+bool g_blkPressHooked = false;
+bool g_blkRelHooked = false;
+bool g_blkEndHooked = false;
 int g_stTx = 0, g_stRx = 0;
 
 // Shell Memory sync state
@@ -388,6 +392,29 @@ UObject* ActorForKey(const std::string& key) {
         }
     }
     return nullptr;
+}
+
+bool IsAbilityOwnedByPawn(UObject* ga, UObject* pawn) {
+    if (!Live(ga) || !Live(pawn)) return false;
+    if (UFunction* fn = ue::FindFunction(ga, "GetAvatarActorFromActorInfo")) {
+        ue::Params p(fn);
+        if (ue::Call(ga, fn, p.data())) {
+            UObject* av = p.Get<UObject*>("ReturnValue");
+            if (Live(av)) return av == pawn;
+        }
+    }
+    UObject* o = ue::GetOuter(ga);
+    if (o == pawn) return true;
+    if (Live(o) && ue::GetOuter(o) == pawn) return true;
+    return false;
+}
+
+bool IsMirroredEnemy(UObject* actor) {
+    if (!actor) return false;
+    for (const MirrorEntry& m : state().combat.mirrors) {
+        if (m.actor == actor) return true;
+    }
+    return false;
 }
 
 bool IsOwnedByLocalPawn(UObject* a, UObject* pawn) {
@@ -496,10 +523,21 @@ void QueueGrabEvent(UObject* inst, UObject* part, UObject* iMon, UObject* pMon) 
     UObject* pawn = net::Pawn();
     if (!Live(pawn) || (inst != pawn && part != pawn)) return;
 
+    const std::string instKey = KeyForActor(inst);
+    const std::string partKey = KeyForActor(part);
+    const double now = Mono();
+    // Deduplicate if both GA_Player_ExecutionBase_C and TriggerPairedAnimation fire for the same finisher
+    if (!g_grabQ.empty()) {
+        const OutGrab& last = g_grabQ.back();
+        if ((now - last.at) < 0.4 && last.instKey == instKey && last.partKey == partKey) {
+            return;
+        }
+    }
+
     OutGrab g;
     g.seq = g_nextGrabSeq++;
-    g.instKey = KeyForActor(inst);
-    g.partKey = KeyForActor(part);
+    g.instKey = instKey;
+    g.partKey = partKey;
     g.instMontage = Live(iMon) ? StripClassPrefix(ue::GetFullName(iMon)) : "";
     g.partMontage = Live(pMon) ? StripClassPrefix(ue::GetFullName(pMon)) : "";
     // Capture the enemy's world location + yaw so the observer can align the finisher cleanly
@@ -511,7 +549,7 @@ void QueueGrabEvent(UObject* inst, UObject* part, UObject* iMon, UObject* pMon) 
         g.hasEnemyPos = true;
         g.px = loc.X; g.py = loc.Y; g.pz = loc.Z; g.pyaw = ey;
     }
-    g.at = Mono();
+    g.at = now;
     g_grabQ.push_back(std::move(g));
     while (g_grabQ.size() > 4) g_grabQ.pop_front();
     ++g_grabTx;
@@ -561,11 +599,13 @@ void OnPlayerExecutionActivate(UObject* self, UFunction*, void*) {
     // In FGameplayEventData: EventTag(0x00,8), Instigator(0x08,8), Target(0x10,8)
     ue::ReadMem(reinterpret_cast<const uint8_t*>(self) + edOff + 0x10, &target, sizeof(target));
     if (!Live(target) || target == pawn) {
-        // Fallback: nearest enemy within 350 uu
+        // Fallback: nearest enemy within 350 uu (skip players & friendly NPCs)
         const Vec3 ploc = net::Loc(pawn);
         double bestD = 350.0;
         for (const NamedActor& na : state().local.tickTails) {
             if (!Live(na.obj) || na.obj == pawn || na.obj == puppet::Actor()) continue;
+            const std::string cn = ue::GetClassName(na.obj);
+            if (ContainsCI(cn, "Player") || ContainsCI(cn, "NPC")) continue;
             const double d = coop::Dist(ploc, net::Loc(na.obj));
             if (d < bestD) { bestD = d; target = na.obj; }
         }
@@ -906,19 +946,10 @@ void ScanLocalClones() {
         g_localClones.push_back(std::move(ce));
     };
 
-    const Vec3 pawnLoc = net::Loc(pawn);
     for (const char* clsName : kCloneClasses) {
-        const bool isHuskClass = (std::strcmp(clsName, "BP_Shell_Spawnable_C") == 0 ||
-                                  std::strcmp(clsName, "BP_Shell_Dummy_Grabbed_C") == 0);
         for (UObject* c : ue::FindAllOf(clsName)) {
             if (!Live(c)) continue;
-            if (isHuskClass) {
-                // Knocked-out shell husks may not retain Owner==pawn after BeginPlay;
-                // match if owned OR within 2500 uu of local pawn (and not a peer mirror).
-                if (!IsOwnedByLocalPawn(c, pawn) && coop::Dist(pawnLoc, net::Loc(c)) > 2500.0) continue;
-            } else {
-                if (!IsOwnedByLocalPawn(c, pawn)) continue;
-            }
+            if (!IsOwnedByLocalPawn(c, pawn)) continue;
             pushLocalClone(c);
         }
     }
@@ -937,9 +968,9 @@ void ScanLocalClones() {
         pushLocalClone(ownerActor);
     }
 
-    // Also catch knocked-out-of-shell husks spawned by GA_ShellSeveredBase_C::SpawnedShell
+    // Also catch knocked-out-of-shell husks spawned by local pawn's GA_ShellSeveredBase_C::SpawnedShell
     for (UObject* sev : ue::FindAllOf("GA_ShellSeveredBase_C")) {
-        if (!Live(sev)) continue;
+        if (!Live(sev) || !IsAbilityOwnedByPawn(sev, pawn)) continue;
         UObject* husk = nullptr;
         if (ue::Get<UObject*>(sev, "SpawnedShell", husk) && Live(husk) &&
             husk != pawn && husk != puppet::Actor()) {
@@ -1135,23 +1166,28 @@ void ApplyPeerClones(const std::vector<CloneEntry>& list) {
     }
 }
 
+void ReleasePairedLock(const PairedActorLock& lk) {
+    // Never restart AI on an enemy that is mirrored (its AI must stay off while MirrorDrive owns it)
+    if (lk.pausedAi && Live(lk.brain) && !IsMirroredEnemy(lk.actor)) {
+        if (UFunction* fnR = ue::FindFunction(lk.brain, "RestartLogic")) {
+            ue::Params pr(fnR);
+            ue::Call(lk.brain, fnR, pr.data());
+        }
+    }
+}
+
 void TickPairedLocks() {
     const double now = Mono();
     for (auto it = g_pairedLocks.begin(); it != g_pairedLocks.end(); ) {
         bool expired = (now >= it->until) || !Live(it->actor);
         if (!expired && Live(it->actor)) {
-            // Release early once the montage finishes (after a 0.35s grace period)
-            if (it->until - now < 3.65 && !Live(GetCurrentMontageOf(it->actor))) {
+            // Release early once the montage finishes (after a 0.35s grace period from lock start)
+            if ((now - it->startedAt) >= 0.35 && !Live(GetCurrentMontageOf(it->actor))) {
                 expired = true;
             }
         }
         if (expired) {
-            if (it->pausedAi && Live(it->brain)) {
-                if (UFunction* fnR = ue::FindFunction(it->brain, "RestartLogic")) {
-                    ue::Params pr(fnR);
-                    ue::Call(it->brain, fnR, pr.data());
-                }
-            }
+            ReleasePairedLock(*it);
             it = g_pairedLocks.erase(it);
         } else {
             ++it;
@@ -1161,30 +1197,37 @@ void TickPairedLocks() {
 
 void LockActorForPairedAnim(UObject* enemy, double durSecs) {
     if (!Live(enemy) || enemy == net::Pawn() || enemy == puppet::Actor()) return;
-    const double until = Mono() + std::max(1.5, std::min(6.0, durSecs));
+    const double now = Mono();
+    const double until = now + std::max(1.5, std::min(6.0, durSecs));
     for (auto& lk : g_pairedLocks) {
         if (lk.actor == enemy) {
+            lk.startedAt = now;
             lk.until = std::max(lk.until, until);
             return;
         }
     }
     PairedActorLock lk;
     lk.actor = enemy;
+    lk.startedAt = now;
     lk.until = until;
-    // Pause local AI brain while the partner's finisher/riposte/execution plays
-    UObject* ctrl = nullptr;
-    if (UFunction* fnC = ue::FindFunction(enemy, "GetController")) {
-        ue::Params pc(fnC);
-        if (ue::Call(enemy, fnC, pc.data())) ctrl = pc.Get<UObject*>("ReturnValue");
-    }
-    if (Live(ctrl)) {
-        UObject* brain = nullptr;
-        if (ue::Get<UObject*>(ctrl, "BrainComponent", brain) && Live(brain)) {
-            if (UFunction* fnS = ue::FindFunction(brain, "StopLogic")) {
-                ue::Params ps(fnS);
-                if (ue::Call(brain, fnS, ps.data())) {
-                    lk.brain = brain;
-                    lk.pausedAi = true;
+    // Pause local AI brain while the partner's finisher/riposte/execution plays,
+    // UNLESS this enemy is already mirrored (MirrorDrive already stopped its AI and
+    // expects it to stay off until MirrorRelease).
+    if (!IsMirroredEnemy(enemy)) {
+        UObject* ctrl = nullptr;
+        if (UFunction* fnC = ue::FindFunction(enemy, "GetController")) {
+            ue::Params pc(fnC);
+            if (ue::Call(enemy, fnC, pc.data())) ctrl = pc.Get<UObject*>("ReturnValue");
+        }
+        if (Live(ctrl)) {
+            UObject* brain = nullptr;
+            if (ue::Get<UObject*>(ctrl, "BrainComponent", brain) && Live(brain)) {
+                if (UFunction* fnS = ue::FindFunction(brain, "StopLogic")) {
+                    ue::Params ps(fnS);
+                    if (ue::Call(brain, fnS, ps.data())) {
+                        lk.brain = brain;
+                        lk.pausedAi = true;
+                    }
                 }
             }
         }
@@ -1324,7 +1367,7 @@ void SampleLocalLute() {
     UObject* pawn = net::Pawn();
     if (Live(pawn)) {
         for (UObject* ga : ue::FindAllOf("GA_SimpleLuteMusicHandler_C")) {
-            if (!Live(ga)) continue;
+            if (!Live(ga) || !IsAbilityOwnedByPawn(ga, pawn)) continue;
             bool playing = ue::GetBool(ga, "bIsPlaying");
             uint8_t sitSt = 0;
             ue::Get<uint8_t>(ga, "SitState", sitSt);
@@ -1502,7 +1545,8 @@ bool BothInPhotoMode() {
 // HookPreSkip on BPC_PhotographyMode_C.Pause / TogglePause / SetTimeDilationPreset
 bool OnPhotoModePauseOrSlomoVeto(UObject*, UFunction* fn, void*) {
     if (!state().toggles.fxGrabs || !state().peer.present) return false; // solo: untouched
-    if (BothInPhotoMode()) return false; // mutual co-op photomode: allow pause/slomo!
+    // Mutual co-op photomode: Host is authoritative for pause/slomo (guest follows host via ApplyPeerPhotoMode)
+    if (BothInPhotoMode() && state().local.role == "host") return false;
     ++g_photoVeto;
     static double lastLog = -1e9;
     const double now = Mono();
@@ -1555,10 +1599,14 @@ void SampleLocalPhotoMode() {
                 next.dilation = 1.0;
             }
         }
-        // If we just exited photomode while a mutual pause was active, resume cleanly
-        if (!next.active && (g_coopPhotoPausedUs || IsGamePausedNow())) {
+        // If we just exited photomode while a mutual pause was active, resume cleanly.
+        // Never unpause unrelated pauses (e.g. ESC pause menu) when photomode was not active.
+        const bool justExited = (g_localPhoto.active && !next.active) || deactivating;
+        if (!next.active && (g_coopPhotoPausedUs || (justExited && IsGamePausedNow()))) {
             SetGamePausedSafe(false);
-            SetGlobalTimeDilationSafe(1.0f);
+            if (g_coopPhotoPausedUs || std::fabs((double)GetGlobalTimeDilationNow() - 1.0) > 0.02) {
+                SetGlobalTimeDilationSafe(1.0f);
+            }
             g_coopPhotoPausedUs = false;
         }
     }
@@ -1656,7 +1704,7 @@ void SampleLocalScriptedMove() {
             }
         }
         // Also mark scripted if pawn is steeply pitched/rolled (slope sliding / tumbling)
-        if (!next.scripted && (std::fabs(pitch) > 10.0 || std::fabs(roll) > 10.0)) {
+        if (!next.scripted && (std::fabs(pitch) > 15.0 || std::fabs(roll) > 15.0)) {
             next.scripted = true;
         }
     }
@@ -1678,16 +1726,29 @@ void SampleLocalScriptedMove() {
 // ===========================================================================
 // Stance & Airborne Sync (ADS Aiming, Active Block, Falling, Scythe Stance)
 // ===========================================================================
-void OnActiveBlockPress(UObject*, UFunction*, void*) { g_localBlockHeld = true; }
-void OnActiveBlockRelease(UObject*, UFunction*, void*) { g_localBlockHeld = false; }
+void OnActiveBlockPress(UObject* self, UFunction*, void*) {
+    if (Live(self) && !IsAbilityOwnedByPawn(self, net::Pawn())) return;
+    g_localBlockHeld = true;
+    g_localBlockPressedAt = Mono();
+}
+void OnActiveBlockRelease(UObject* self, UFunction*, void*) {
+    if (Live(self) && !IsAbilityOwnedByPawn(self, net::Pawn())) return;
+    g_localBlockHeld = false;
+}
+void OnActiveBlockEnd(UObject* self, UFunction*, void*) {
+    if (Live(self) && !IsAbilityOwnedByPawn(self, net::Pawn())) return;
+    g_localBlockHeld = false;
+}
 
-int ClassifySidearmAds() {
+int ClassifySidearmAds(bool* hasKnownSidearm = nullptr) {
     const std::string& w = state().local.wpns;
+    if (hasKnownSidearm) *hasKnownSidearm = true;
     if (ContainsCI(w, "Ballistazooka")) return 2;
     if (ContainsCI(w, "Nail") || ContainsCI(w, "Neil")) return 3;
     if (ContainsCI(w, "Trebuch")) return 4;
     if (ContainsCI(w, "CursedChild")) return 5;
     if (ContainsCI(w, "Crossbow") || ContainsCI(w, "Repeater") || ContainsCI(w, "Parasite")) return 1;
+    if (hasKnownSidearm) *hasKnownSidearm = false;
     return 1; // generic ADS crossbow pose fallback
 }
 
@@ -1702,9 +1763,13 @@ void SampleLocalStance() {
             UObject* aimComp = nullptr;
             if (ue::Get<UObject*>(pawn, "BPC_AimComponent", aimComp) && Live(aimComp)) {
                 if (ue::GetBool(aimComp, "bIsAiming")) {
-                    // Don't override lute ADS (lute has its own dedicated sync lane)
-                    if (!g_localLute.playing && !ContainsCI(state().local.wpns, "Lute")) {
-                        next.adsKind = ClassifySidearmAds();
+                    // Don't override lute ADS (lute has its own dedicated sync lane),
+                    // but still allow sidearm ADS if the player carries both a lute and a ranged sidearm.
+                    bool hasRanged = false;
+                    int kind = ClassifySidearmAds(&hasRanged);
+                    if (!g_localLute.playing && g_localLute.sitState == 0 &&
+                        (hasRanged || !ContainsCI(state().local.wpns, "Lute"))) {
+                        next.adsKind = kind;
                     }
                 }
             }
@@ -1716,8 +1781,31 @@ void SampleLocalStance() {
                     next.falling = true;
                 }
             }
-            // 3. Active Block / Guard
-            next.blocking = g_localBlockHeld;
+            // 3. Active Block / Guard -- poll live GA_ActiveBlock_C / GA_Action_ActiveBlock_Hold_C
+            // so guard-break, stagger, dodge, death, or shell sever can never leave block stuck.
+            bool blockAbilityActive = false;
+            bool sawOwnedBlockAbility = false;
+            for (const char* blkCls : {"GA_ActiveBlock_C", "GA_Action_ActiveBlock_Hold_C"}) {
+                for (UObject* ga : ue::FindAllOf(blkCls)) {
+                    if (!Live(ga) || !IsAbilityOwnedByPawn(ga, pawn)) continue;
+                    sawOwnedBlockAbility = true;
+                    if (ue::GetBool(ga, "bIsActive")) {
+                        blockAbilityActive = true;
+                        break;
+                    }
+                }
+                if (blockAbilityActive) break;
+            }
+            if (blockAbilityActive) {
+                next.blocking = true;
+            } else if (g_localBlockHeld) {
+                // Allow a brief 0.35s startup window after Press before clearing if the ability never activated
+                if (sawOwnedBlockAbility && (Mono() - g_localBlockPressedAt) > 0.35) {
+                    g_localBlockHeld = false;
+                } else {
+                    next.blocking = true;
+                }
+            }
             // 4. Clockwork Scythe Ability Stance (ABPL_Locomotion_ScytheAbility_C linked)
             if (ContainsCI(state().local.wpns, "Scythe")) {
                 for (UObject* layer : ue::FindAllOf("ABPL_Locomotion_ScytheAbility_C")) {
@@ -1762,15 +1850,9 @@ void RecordLocalShellMemory(bool active, const std::string& clsPath) {
 
 void OnShellMemoryStart(UObject* self, UFunction*, void*) {
     if (tl_replaying || !state().toggles.fxGrabs || !state().peer.present || !Live(self)) return;
-    std::string clsPath;
-    UObject* spawned = nullptr;
-    if (ue::Get<UObject*>(self, "SpawnedShellMemory", spawned) && Live(spawned)) {
-        if (ue::UClass* c = ue::GetClass(spawned)) {
-            clsPath = StripClassPrefix(ue::GetFullName(reinterpret_cast<UObject*>(c)));
-        }
-    }
-    if (clsPath.empty()) clsPath = ue::GetClassName(self);
-    RecordLocalShellMemory(true, clsPath);
+    std::string handlerTail = net::Tail(self);
+    if (handlerTail.empty()) handlerTail = ue::GetClassName(self);
+    RecordLocalShellMemory(true, handlerTail);
 }
 
 void OnShellMemoryEnd(UObject*, UFunction*, void*) {
@@ -1781,46 +1863,63 @@ void OnShellMemoryEnd(UObject*, UFunction*, void*) {
 void SampleLocalShellMemory() {
     if (!state().peer.present) return;
     bool found = false;
-    std::string clsPath;
+    std::string handlerTail;
     for (UObject* h : ue::FindAllOf("BP_ShellMemoryHandler_C")) {
         if (!Live(h)) continue;
         UObject* mem = nullptr;
         if (ue::Get<UObject*>(h, "SpawnedShellMemory", mem) && Live(mem)) {
             found = true;
-            if (ue::UClass* c = ue::GetClass(mem)) {
-                clsPath = StripClassPrefix(ue::GetFullName(reinterpret_cast<UObject*>(c)));
-            }
+            handlerTail = net::Tail(h);
+            if (handlerTail.empty()) handlerTail = ue::GetClassName(h);
             break;
         }
     }
-    if (found && !g_localMem.active) RecordLocalShellMemory(true, clsPath);
+    if (found && !g_localMem.active) RecordLocalShellMemory(true, handlerTail);
     else if (!found && g_localMem.active && g_localMem.clsPath.find("TEST_") != 0) RecordLocalShellMemory(false, "");
 }
 
-void ApplyPeerShellMemory(bool active, int seq, const std::string& clsPath) {
+void ApplyPeerShellMemory(bool active, int seq, const std::string& handlerTail) {
     if (seq <= g_lastRxMemSeq) return;
     g_lastRxMemSeq = seq;
     g_peerMem.active = active;
     g_peerMem.seq = seq;
-    g_peerMem.clsPath = clsPath;
+    g_peerMem.clsPath = handlerTail;
     ++g_memRx;
-    net::Log("fx_grabs: peer shell memory <- active=%d seq=%d cls=%s",
-             active ? 1 : 0, seq, clsPath.c_str());
+    net::Log("fx_grabs: peer shell memory <- active=%d seq=%d handler=%s",
+             active ? 1 : 0, seq, handlerTail.c_str());
 
-    if (active && !g_localMem.active && clsPath.find("TEST_") != 0) {
-        // Pull partner into the matching Shell Memory if a handler is loaded
+    if (active && !g_localMem.active && handlerTail.find("TEST_") != 0) {
+        // Pull partner into the matching Shell Memory handler (exact tail match first,
+        // fallback to nearest handler within 3500 uu of local pawn).
+        UObject* pawn = net::Pawn();
+        const bool hasPawn = Live(pawn);
+        const Vec3 ploc = hasPawn ? net::Loc(pawn) : Vec3{};
+        UObject* matched = nullptr;
+        UObject* nearest = nullptr;
+        double bestD = 3500.0;
         for (UObject* h : ue::FindAllOf("BP_ShellMemoryHandler_C")) {
             if (!Live(h)) continue;
             UObject* cur = nullptr;
-            if (ue::Get<UObject*>(h, "SpawnedShellMemory", cur) && Live(cur)) break;
-            if (UFunction* fnStart = ue::FindFunction(h, "StartMemory")) {
+            if (ue::Get<UObject*>(h, "SpawnedShellMemory", cur) && Live(cur)) {
+                return; // already inside a shell memory locally
+            }
+            if (!handlerTail.empty() && net::Tail(h) == handlerTail) {
+                matched = h;
+            }
+            if (hasPawn) {
+                const double d = coop::Dist(ploc, net::Loc(h));
+                if (d < bestD) { bestD = d; nearest = h; }
+            }
+        }
+        UObject* target = Live(matched) ? matched : nearest;
+        if (Live(target)) {
+            if (UFunction* fnStart = ue::FindFunction(target, "StartMemory")) {
                 tl_replaying = true;
                 ue::Params p(fnStart);
-                ue::Call(h, fnStart, p.data());
+                ue::Call(target, fnStart, p.data());
                 tl_replaying = false;
-                net::Log("fx_grabs: mirrored StartMemory on local BP_ShellMemoryHandler_C");
+                net::Log("fx_grabs: mirrored StartMemory on %s", net::Tail(target).c_str());
             }
-            break;
         }
     }
 }
@@ -2105,12 +2204,21 @@ void Tick2() {
             net::Log("fx_grabs: proj hooks installed (begin=%d rebegin=%d throw=%d)", p1 ? 1 : 0, p2 ? 1 : 0, p3 ? 1 : 0);
         }
     }
-    if (!g_stanceHooksInstalled) {
-        bool b1 = ue::HookPost("GA_Action_ActiveBlock_Press_C.SpartaAbilityCommitted", &OnActiveBlockPress);
-        bool b2 = ue::HookPost("GA_Action_ActiveBlock_Release_C.SpartaAbilityCommitted", &OnActiveBlockRelease);
-        if (b1 || b2) {
-            g_stanceHooksInstalled = true;
-            net::Log("fx_grabs: stance hooks installed (blkPress=%d blkRel=%d)", b1 ? 1 : 0, b2 ? 1 : 0);
+    if (!g_blkPressHooked || !g_blkRelHooked || !g_blkEndHooked) {
+        const bool prevAny = g_blkPressHooked || g_blkRelHooked || g_blkEndHooked;
+        bool added = false;
+        if (!g_blkPressHooked && ue::HookPost("GA_Action_ActiveBlock_Press_C.SpartaAbilityCommitted", &OnActiveBlockPress)) {
+            g_blkPressHooked = true; added = true;
+        }
+        if (!g_blkRelHooked && ue::HookPost("GA_Action_ActiveBlock_Release_C.SpartaAbilityCommitted", &OnActiveBlockRelease)) {
+            g_blkRelHooked = true; added = true;
+        }
+        if (!g_blkEndHooked && ue::HookPost("GA_ActiveBlock_C.K2_OnEndAbility", &OnActiveBlockEnd)) {
+            g_blkEndHooked = true; added = true;
+        }
+        if (added || (!prevAny && (g_blkPressHooked || g_blkRelHooked || g_blkEndHooked))) {
+            net::Log("fx_grabs: stance hooks installed (blkPress=%d blkRel=%d blkEnd=%d)",
+                     g_blkPressHooked ? 1 : 0, g_blkRelHooked ? 1 : 0, g_blkEndHooked ? 1 : 0);
         }
     }
     if (!g_memHooksInstalled) {
@@ -2150,6 +2258,9 @@ void Reset() {
     g_localClones.clear();
     ClearPeerClones();
 
+    for (const PairedActorLock& lk : g_pairedLocks) {
+        ReleasePairedLock(lk);
+    }
     g_pairedLocks.clear();
     g_localLute = LuteState{};
     g_useLuteOverride = false;
@@ -2169,6 +2280,7 @@ void Reset() {
     g_useStanceOverride = false;
     g_peerStance = StanceState{};
     g_localBlockHeld = false;
+    g_localBlockPressedAt = 0.0;
 
     g_localMem = ShellMemState{};
     g_peerMem = ShellMemState{};
