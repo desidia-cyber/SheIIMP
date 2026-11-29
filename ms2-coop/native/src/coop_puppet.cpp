@@ -773,7 +773,9 @@ void Setup(ue::UObject* actor) {
     ue::UObject* mc = CharacterMovement(actor);
     if (mc != nullptr) {
         SetMovementMode(mc, 1, 0);
-        ue::Set<bool>(mc, "bOrientRotationToMovement", false);
+        // [AUDIT-BOOL] a native 1-bit bitfield: Set<bool> memcpy'd a whole byte over
+        // the seven neighbouring movement flags.  SetBool applies the property mask.
+        ue::SetBool(mc, "bOrientRotationToMovement", false);
         ue::Set<float>(mc, "MaxAcceleration", 2048.0f);
     }
     net::Log("puppet ready: %s (drive=movement-input)", net::FullName(actor).c_str());

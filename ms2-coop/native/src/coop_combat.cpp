@@ -1034,7 +1034,24 @@ std::vector<NpcRow> CollectNpcs() {
                     p.Set<ue::UObject*>("ComponentClass", reinterpret_cast<ue::UObject*>(s_astralCls));
                     if (ue::Call(a, fnComp, p.data())) {
                         ue::UObject* comp = p.Get<ue::UObject*>("ReturnValue");
-                        if (Live(comp) && !ue::GetBool(comp, "bIsCached") && ue::GetBool(comp, "bCharacterEnabled")) continue;
+                        if (Live(comp) && !ue::GetBool(comp, "bIsCached") && ue::GetBool(comp, "bCharacterEnabled")) {
+                            // [AUDIT-ASTRAL] ordinary enemies carry this component enabled too:
+                            // only one a PLAYER owns is a clone or summon (as in coop_fx_grabs).
+                            UObject* summoner = nullptr;
+                            ue::Get<UObject*>(comp, "OwnerSpartaCharacter", summoner);
+                            const bool players = Live(summoner) &&
+                                (summoner == pawn || summoner == pup ||
+                                 Contains(ClassFullName(summoner), "BP_PlayerCharacter"));
+                            static int logged = 0;
+                            if (logged < 4) {
+                                ++logged;
+                                net::Log("combat: [R10-CLONE] %s has an enabled astral component, owner=%s -> %s",
+                                         net::Tail(a).c_str(),
+                                         Live(summoner) ? net::Tail(summoner).c_str() : "-",
+                                         players ? "player summon, skipped" : "enemy");
+                            }
+                            if (players) continue;
+                        }
                     }
                 }
             }
@@ -2964,6 +2981,9 @@ bool KillTail(const std::string& tail, const char* reason) {
 // ===========================================================================
 // Reset -- a world change frees every cached actor (HANDOFF.md 18)
 // ===========================================================================
+// "pd" is cumulative from zero in the new process: take a fresh baseline.
+void PeerRestarted() { state().combat.hasPdGot = false; }
+
 void Reset() {
     CombatState& c = state().combat;
 

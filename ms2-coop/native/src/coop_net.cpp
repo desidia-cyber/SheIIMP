@@ -57,6 +57,7 @@
 // ---------------------------------------------------------------------------
 
 #include "coop_state.h"
+#include "coop_wire.h"
 
 #include "ms2_log.h"
 #include "ms2_ue.h"
@@ -811,6 +812,10 @@ void Toggles::Load() {
         {&lookEnabled,   "LOOK_OFF.txt",       false},
         {&loadOn,        "LOAD_ON.txt",        true},
         {&wsLedgerOn,    "WS_LEDGER_OFF.txt",  false},
+        {&restreamGuard, "RESTREAM_OFF.txt",   false},
+        {&dlgPeek,       "DLGPEEK_OFF.txt",    false},
+        {&assetGuard,    "ASSETGUARD_OFF.txt", false},
+        {&doorLoadGate,  "DOORLOAD_OFF.txt",   false},
         // [R5-WORLD] store-A2 switch: the 7 extra WS_KINDS classes, the 5 extra
         // fields on watched classes and the typed "wt" section all disappear.
         {&ws2Enabled,    "WS2_OFF.txt",        false},
@@ -950,6 +955,7 @@ void ResetAll() {
     P.montage = MontageSig();
     P.hasPd = false;
     P.pd = 0.0;
+    steam::FlushRx();   // events queued for the old map must not land in the new one
 
     net::Step("reset local", Guard::None, []() { local::Reset(); });
     net::Step("reset puppet", Guard::None, []() { puppet::Reset(); });
@@ -1138,6 +1144,18 @@ bool                    g_ioStop = false;
 
 constexpr size_t kIOMaxQueuedAppends = 512;   // a stuck disk must not eat the heap
 
+// probe.log would otherwise grow for as long as the install lives: past this size
+// it becomes <name>.1 (replacing the previous one) and starts again.
+constexpr long long kMaxAppendFileBytes = 16LL * 1024 * 1024;
+
+void RotateIfBig(const std::wstring& path) {
+    WIN32_FILE_ATTRIBUTE_DATA a{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &a)) return;
+    const long long size = ((long long)a.nFileSizeHigh << 32) | a.nFileSizeLow;
+    if (size < kMaxAppendFileBytes) return;
+    MoveFileExW(path.c_str(), (path + L".1").c_str(), MOVEFILE_REPLACE_EXISTING);
+}
+
 void IoWorker() {
     for (;;) {
         WriteJob job;
@@ -1169,6 +1187,7 @@ void IoWorker() {
             }
         }
         if (job.append) {
+            RotateIfBig(job.path);
             AppendToFile(job.path, job.text);
         } else {
             WriteWholeFile(job.path, job.text);
@@ -1423,21 +1442,39 @@ ue::UObject* Find(const std::string& path, bool requestLoad) {
     // only caches *bare* names, so without this every look/weapon apply would
     // walk GObjects.  A miss is never cached -- the game may load it later, and
     // that is exactly what the Lua retried for.
-    static std::vector<NamedActor> hits;
-    for (const NamedActor& n : hits) {
-        if (n.tail == path) {
-            if (n.obj && ue::IsValid(n.obj)) return n.obj;
-            break;                          // died (map unload): fall through
+    // IsValid alone is not enough: a purged asset's memory and array slot can be
+    // handed to another object (a mesh setter then faults on the stranger), so the
+    // entry also remembers WHICH object it was.  A dead entry is replaced in place.
+    struct AssetHit {
+        std::string path;
+        ue::ObjRef same;
+        ue::UObject* raw;
+    };
+    static std::vector<AssetHit> hits;
+    for (std::size_t i = 0; i < hits.size(); ++i) {
+        if (hits[i].path != path) continue;
+        ue::UObject* cached = toggles().assetGuard ? hits[i].same.Get() : hits[i].raw;
+        if (cached && ue::IsValid(cached)) return cached;
+        if (!cached && ue::IsValid(hits[i].raw)) {
+            Log("asset cache: the memory of %s now holds %s -- looking it up again",
+                path.c_str(), FullName(hits[i].raw).c_str());
         }
+        break;                              // gone (map unload): fall through
     }
+    const auto remember = [&path](ue::UObject* found) {
+        for (AssetHit& h : hits) {
+            if (h.path != path) continue;
+            h.same = found;
+            h.raw = found;
+            return;
+        }
+        hits.push_back(AssetHit{path, found, found});
+    };
 
     const char* p = path.c_str();
     ue::UObject* o = ue::FindObject(p);
     if (o && ue::IsValid(o)) {
-        NamedActor entry;
-        entry.tail = path;
-        entry.obj = o;
-        hits.push_back(entry);
+        remember(o);
         return o;
     }
 
@@ -1451,10 +1488,7 @@ ue::UObject* Find(const std::string& path, bool requestLoad) {
         if (toggles().assetLoad) {
             ue::UObject* loaded = load::Asset(path);
             if (loaded) {
-                NamedActor entry;
-                entry.tail = path;
-                entry.obj = loaded;
-                hits.push_back(entry);
+                remember(loaded);
                 return loaded;
             }
         } else if (!g_loadUnavailableWarned) {
@@ -1529,96 +1563,31 @@ void Console(const std::string& text) {
 }
 
 // ---------------------------------------------------------------------------
-// the wire codec -- main.lua:1426-1451
+// the wire codec -- main.lua:1426-1451 (the parsers live in coop_wire.h)
 // ---------------------------------------------------------------------------
 
-namespace {
-
-// '"<key>"' -> position just past it.
-bool FindKey(const std::string& line, const char* key, size_t* after) {
-    if (!key) return false;
-    const std::string pat = std::string("\"") + key + "\"";
-    const size_t p = line.find(pat);
-    if (p == std::string::npos) return false;
-    if (after) *after = p + pat.size();
-    return true;
-}
-
-// skip %s* ':' %s* ; returns the position of the value.
-bool SkipToValue(const std::string& line, size_t pos, size_t* value) {
-    while (pos < line.size() && (unsigned char)line[pos] <= ' ') ++pos;
-    if (pos >= line.size() || line[pos] != ':') return false;
-    ++pos;
-    while (pos < line.size() && (unsigned char)line[pos] <= ' ') ++pos;
-    if (value) *value = pos;
-    return true;
-}
-
-bool IsNumChar(char c) {
-    return (c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' || c == 'e' || c == 'E';
-}
-
-}  // namespace
-
 bool Section(const std::string& line, const char* key, std::string* out) {
-    if (out) out->clear();
-    if (!key) return false;
-    const std::string pat = std::string("\"") + key + "\":";
-    const size_t i = line.find(pat);
-    if (i == std::string::npos) return false;
-    const size_t start = line.find('[', i);
-    if (start == std::string::npos) return false;
-    int depth = 0;
-    for (size_t j = start; j < line.size(); ++j) {
-        const char c = line[j];
-        if (c == '[') {
-            ++depth;
-        } else if (c == ']') {
-            --depth;
-            if (depth == 0) {
-                if (out) *out = line.substr(start, j - start + 1);
-                return true;
-            }
-        }
-    }
-    return false;
+    return wire::Section(line, key, out);
 }
 
 bool KvNum(const std::string& line, const char* key, double* out) {
-    size_t pos = 0, val = 0;
-    if (!FindKey(line, key, &pos) || !SkipToValue(line, pos, &val)) return false;
-    size_t end = val;
-    while (end < line.size() && IsNumChar(line[end])) ++end;
-    if (end == val) return false;                 // `"x":` with no number
-    const std::string num = line.substr(val, end - val);
-    char* stop = nullptr;
-    const double v = strtod(num.c_str(), &stop);
-    if (stop == num.c_str()) return false;        // tonumber() -> nil (e.g. a lone "-")
-    if (out) *out = v;
-    return true;
+    return wire::KvNum(line, key, out);
 }
 
 bool KvInt(const std::string& line, const char* key, int64_t* out) {
     double v = 0.0;
-    if (!KvNum(line, key, &v)) return false;
+    if (!KvNum(line, key, &v) || v < -9.0e18 || v > 9.0e18) return false;
     if (out) *out = (int64_t)v;
     return true;
 }
 
 bool KvStr(const std::string& line, const char* key, std::string* out) {
-    if (out) out->clear();
-    size_t pos = 0, val = 0;
-    if (!FindKey(line, key, &pos) || !SkipToValue(line, pos, &val)) return false;
-    if (val >= line.size() || line[val] != '"') return false;
-    const size_t close = line.find('"', val + 1);
-    if (close == std::string::npos) return false;
-    if (out) *out = line.substr(val + 1, close - val - 1);
-    return true;
+    return wire::KvStr(line, key, out);
 }
 
 bool KvHas(const std::string& line, const char* key) {
     size_t pos = 0, val = 0;
-    return FindKey(line, key, &pos) && SkipToValue(line, pos, &val);
+    return wire::FindKey(line, key, &pos) && wire::SkipToValue(line, pos, &val);
 }
 
 // main.lua:1942 -- a *substring* test, deliberately not a parse.
@@ -1852,6 +1821,22 @@ std::string MergePartLines(const std::vector<std::string>& lines, int* partsOut,
 
 }  // namespace
 
+namespace {
+
+// Our own session id, fixed for the life of this process.
+unsigned SessionId() {
+    static const unsigned id = [] {
+        LARGE_INTEGER q{};
+        QueryPerformanceCounter(&q);
+        const unsigned v = (unsigned)q.QuadPart ^ ((unsigned)GetCurrentProcessId() * 2654435761u) ^
+                           (unsigned)GetTickCount64();
+        return (v & 0x7fffffffu) | 1u;
+    }();
+    return id;
+}
+
+}  // namespace
+
 // ---------------------------------------------------------------------------
 // Publish -- main.lua:1566-1606 sendOwn
 //
@@ -1900,7 +1885,7 @@ void Publish() {
     line.reserve(4096);
     const uint64_t jsonT0 = ue::CostNow();
     AppendFmt(&line,
-              "{\"t\":\"p\",\"id\":\"%s\",\"sq\":%lld,"
+              "{\"t\":\"p\",\"id\":\"%s\",\"sq\":%lld,\"ses\":%u,"
               "\"x\":%.2f,\"y\":%.2f,\"z\":%.2f,"
               "\"vx\":%.1f,\"vy\":%.1f,\"vz\":%.1f,"
               "\"yaw\":%.1f,\"pitch\":%.1f,"
@@ -1908,7 +1893,7 @@ void Publish() {
               "\"mseq\":\"%s\",\"mpos\":%.3f,\"mrate\":%.3f,\"mid\":%d,"
               "\"body\":\"%s\",\"apart\":\"%s\",\"wpn\":\"%s\",\"wsock\":\"%s\","
               "\"wpns\":%s,\"lk\":\"%s\"",
-              L.me.c_str(), (long long)L.seq, L.pos.X, L.pos.Y, L.pos.Z, L.vel.X, L.vel.Y,
+              L.me.c_str(), (long long)L.seq, SessionId(), L.pos.X, L.pos.Y, L.pos.Z, L.vel.X, L.vel.Y,
               L.vel.Z, L.rot.Yaw, L.rot.Pitch, L.anim.c_str(), L.speed,
               L.montage.path.c_str(), mpos, mrate, mid, L.body.c_str(), L.apart.c_str(),
               L.wpn.c_str(), L.wsock.c_str(), wpns.c_str(), appear::Mine().c_str());
@@ -2196,6 +2181,9 @@ std::string MergePartLines(const std::vector<std::string>& lines, int* partsOut,
 // Reads peer_<id>.txt, which holds one JSON object per part, and hands back the
 // ONE line the rest of this file parses.  A single-line file (an old peer, or
 // WIRE_SPLIT_OFF on the sender) is returned byte-identical.
+static bool MergePacketText(const std::string& text, std::string* out, int* parts,
+                            std::size_t* maxBytes, int* expected);
+
 bool ReadPeerPacket(const std::string& name, std::string* out, int* parts,
                     std::size_t* maxBytes, int* expected) {
     out->clear();
@@ -2208,7 +2196,11 @@ bool ReadPeerPacket(const std::string& name, std::string* out, int* parts,
     } else {
         if (!ReadText(name, &text)) return false;
     }
+    return MergePacketText(text, out, parts, maxBytes, expected);
+}
 
+static bool MergePacketText(const std::string& text, std::string* out, int* parts,
+                            std::size_t* maxBytes, int* expected) {
     std::vector<std::string> lines;
     std::size_t start = 0;
     while (start < text.size()) {
@@ -2306,22 +2298,79 @@ double g_applyPeerAt = -1.0e9;
 // a local hold longer than the 6 s staleness window made a living partner count as
 // down and turned a boss hold into a party wipe (round 5, measured).  So while
 // ApplyPeer is not running, read the line here only for the death module.
+bool PeekPeerLine(std::string* out, unsigned* cursor) {
+    // [R7-WIRE] the peer data holds one line per part and any one of them may carry
+    // the key a caller wants, so merge what arrived just like ApplyPeer does.  Over
+    // Steam/LAN only look at the newest datagram: taking it off the queue would lose
+    // the one-shot events in it for every other module.
+    if (steam::IsActive()) {
+        std::string text;
+        if (!steam::PeekNewestPacket(&text, cursor) ||
+            !MergePacketText(text, out, nullptr, nullptr, nullptr)) {
+            return false;
+        }
+    } else if (!ReadPeerPacket("peer_" + state().local.peer + ".txt", out, nullptr, nullptr,
+                               nullptr)) {
+        return false;
+    }
+    if (out->empty() || HasRdy0(*out)) return false;
+    wire::SanitizeNonFinite(*out);
+    return true;
+}
+
 void DeathPeerKeepAlive() {
     if (Now() - g_applyPeerAt < 0.5) return;
+    static unsigned cursor = 0;
     std::string line;
-    // [R7-WIRE] the peer file holds one line per part; the death keys are in one
-    // of them, so merge what arrived just like ApplyPeer does
-    if (!ReadPeerPacket("peer_" + state().local.peer + ".txt", &line, nullptr, nullptr, nullptr) ||
-        line.empty()) {
-        return;
-    }
-    if (HasRdy0(line)) return;
-    death::OnPeerLine(line);
+    if (PeekPeerLine(&line, &cursor)) death::OnPeerLine(line);
 }
+
+namespace {
+
+// "ses" names the partner's PROCESS.  Its one-shot event counters start again at 1
+// when it relaunches, while ours still hold the old high-water marks, so every
+// receiver has to forget them or ignore the new process until it catches up.
+void NotePeerSession(const std::string& line) {
+    static int64_t peerSes = 0;
+    int64_t ses = 0;
+    if (!KvInt(line, "ses", &ses) || ses == 0 || ses == peerSes) return;
+    const bool restarted = peerSes != 0;
+    peerSes = ses;
+    if (!restarted) return;
+    Log("peer: new session id -- forgetting the old process's event counters");
+    Step("peerNewCombat", Guard::None, []() { combat::PeerRestarted(); });
+    Step("peerNewBoss", Guard::None, []() { boss::PeerRestarted(); });
+    Step("peerNewDialog", Guard::None, []() { dialog::PeerRestarted(); });
+    Step("peerNewDrops", Guard::None, []() { drops::PeerRestarted(); });
+    Step("peerNewWorld", Guard::None, []() { world::PeerRestarted(); });
+    Step("peerNewBreak", Guard::None, []() { brk::PeerRestarted(); });
+    Step("peerNewWall", Guard::None, []() { wall::PeerRestarted(); });
+    Step("peerNewHit", Guard::None, []() { hithook::PeerRestarted(); });
+    Step("peerNewBscale", Guard::None, []() { beacon_scale::PeerRestarted(); });
+    Step("peerNewFx", Guard::None, []() { fx_grabs::PeerRestarted(); });
+    Step("peerNewPartb", Guard::None, []() { partb::PeerRestarted(); });
+}
+
+// Most datagrams one ApplyPeer call will work through (the Steam/LAN queue cap).
+constexpr int kMaxPacketsPerApply = 48;
+
+}  // namespace
+
+static bool ApplyPeerPacket();
 
 void ApplyPeer() {
     g_applyPeerAt = Now();
     dialog::NoteApplyAt();
+    // The file relay holds one current state.  Steam/LAN queue every datagram, and
+    // each is applied in order so the one-shot events in the older ones survive a
+    // stall; the state they carry is simply overwritten by the newer ones.
+    for (int i = 0; i < kMaxPacketsPerApply; ++i) {
+        if (!ApplyPeerPacket() || !steam::IsActive()) break;
+    }
+}
+
+// One packet.  False when there was nothing to read.
+static bool ApplyPeerPacket() {
     PeerState& P = state().peer;
     const std::string file = "peer_" + state().local.peer + ".txt";
 
@@ -2331,8 +2380,10 @@ void ApplyPeer() {
     int parts = 0;
     int expected = 0;
     std::size_t maxBytes = 0;
-    if (!ReadPeerPacket(file, &line, &parts, &maxBytes, &expected)) return;
-    if (line.empty()) return;
+    if (!ReadPeerPacket(file, &line, &parts, &maxBytes, &expected)) return false;
+    if (line.empty()) return true;
+    wire::SanitizeNonFinite(line);
+    NotePeerSession(line);
     gWireRxParts = parts;
     gWireRxMax = maxBytes;
     gWireRxBytes = line.size();
@@ -2353,12 +2404,12 @@ void ApplyPeer() {
     if (HasRdy0(line)) {
         if (P.present) P.live = false;
         P.ready = false;
-        return;
+        return true;
     }
 
     // main.lua:1947 -- no "x" means the packet is useless: nothing else updates.
     double x = 0.0;
-    if (!KvNum(line, "x", &x)) return;
+    if (!KvNum(line, "x", &x)) return true;
 
     double num = 0.0;
     if (KvNum(line, "spd", &num)) P.speed = num;   // `peerSpeed = m.spd or peerSpeed`
@@ -2493,6 +2544,7 @@ void ApplyPeer() {
         Step("partbReadPeer", Guard::None, [&line]() { partb::OnPeerLine(line); });
     }
     // [R5-BODY] end
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -3235,6 +3287,11 @@ void RunCommands() {
             area::Inject(rest);
         } else if (cmd == "labgod") {
             area::LabGod(rest);
+        } else if (cmd == "labhold") {
+            // lab only: the local hold a hard ready loss arms (ApplyPeer is skipped)
+            const double secs = ParseOptNumber(rest, 5.0);
+            SetLocalHold(secs);
+            Log("labhold %.0fs", secs);
         } else if (cmd == "interdump") {      // [R10-INTERDUMP]
             area::InterDump(rest);
         } else if (cmd == "areacomp") {       // [R10-INTERDUMP]

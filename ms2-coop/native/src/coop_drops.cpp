@@ -792,6 +792,8 @@ void Tick2() {
     if (TraceOn()) DrainTrace();
 }
 
+void PeerRestarted() { D().lastPeerSeq = 0; }
+
 void Reset() {
     // Every pointer in here dies with the world; the counters are session facts
     // and stay (the verdict reads them), the events do not survive a map load.

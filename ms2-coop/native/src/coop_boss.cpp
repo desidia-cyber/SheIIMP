@@ -1029,6 +1029,8 @@ void OnPeerLine(const std::string& line) {
     }
 }
 
+void PeerRestarted() { BS().seenSeq.Clear(); }
+
 void Reset() {
     BossState& B = BS();
     B.bosses.clear();
@@ -1036,7 +1038,8 @@ void Reset() {
     B.retries.clear();
     B.appliedPhase.Clear();
     B.seenSeq.Clear();
-    B.localSeq.Clear();
+    // localSeq survives: the peer keeps what it has seen from us across our own
+    // world changes, so counting from 1 again would get our events dropped
     B.lastScanAt = -1.0e9;
     B.flipSeen = false;
     g_spawnScanAt = -1.0e9;
