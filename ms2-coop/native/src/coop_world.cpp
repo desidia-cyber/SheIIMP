@@ -17,9 +17,10 @@
 //     this file touches it. The Lua does not use it either: it keys every save
 //     object by a hash of its owning actor's name, and keeps a text ledger of
 //     the keys it has ever known true so state survives an actor streaming out.
-//   * a value is not trusted until its object has existed for kWsSettle (8 s):
-//     a freshly loaded BP_HubDoor_C reads DoorIsOpen=true for ~3 s until its
-//     save is applied. Ignoring that gate makes both clients flap.
+//   * a value is not trusted until its object has existed for kWsSettle (8 s).
+//     A freshly loaded BP_HubDoor_C reads DoorIsOpen=true (its class default)
+//     until its save is applied, which can take longer than that (22 s seen), so
+//     a door also waits for SpartaSave.bSaveLoaded -- see DoorSaveLoading.
 //
 // ---------------------------------------------------------------------------
 // CONTRACT-REQUESTs (things coop_state.h / ms2_ue.h cannot express)
@@ -692,6 +693,35 @@ void MarkTrue(const std::string& key) {
 // WsOwnerActor below (it needs the same object helpers).
 ue::UObject* CanonicalSaveObject(ue::UObject* o);
 
+// OpenDoor writes the save through SpartaWorldStateHelper.WriteABool with the door
+// as world context, and faults when the door's GetWorld() returns null (a streamed
+// level that is loaded but not part of the world, or a level being torn down).
+// So ask exactly that, once the same call has returned the current world for our
+// own pawn; otherwise judge by the level's OwningWorld.
+bool ActorHasWorld(ue::UObject* actor) {
+    ue::UObject* current = net::World();
+    ue::UObject* pawn = net::Pawn();
+    if (Tg().restreamGuard && current && net::Valid(pawn) &&
+        ue::VirtualGetWorld(pawn) == current) {
+        return ue::VirtualGetWorld(actor) != nullptr;
+    }
+    ue::UObject* level = ue::GetOuter(actor);
+    if (!level || !net::Valid(level)) return false;
+    if (ue::PropOffset(level, "OwningWorld") < 0) return true;  // not a ULevel: cannot judge
+    ue::UObject* world = nullptr;
+    return ue::Get<ue::UObject*>(level, "OwningWorld", world) && world != nullptr;
+}
+
+// True while a hub door's save component says it has not loaded yet: DoorIsOpen
+// is still the class default (true) and means nothing.  A door without the
+// component or the flag is judged by the settle window alone, as before.
+bool DoorSaveLoading(ue::UObject* door) {
+    ue::UObject* comp = nullptr;
+    if (!ue::Get<ue::UObject*>(door, "SpartaSave", comp) || !net::Valid(comp)) return false;
+    const BoolRead rd = ReadBoolField(comp, "bSaveLoaded");
+    return rd.ok && rd.exists && !rd.value;
+}
+
 void WsScan() {
     // one class per call: FindAllOf walks the whole object array.
     // kindIdx is 1-based like the Lua's WS.kindIdx (0 = "no scan yet") so the
@@ -714,6 +744,14 @@ void WsScan() {
     // Lua read rt() per row (~100 engine calls per pass) before this was hoisted
     const double now = NowSane();
 
+    // An actor keeps its full name when its cell streams out and back in, so for the
+    // actor-held kinds the name alone cannot show that the object is new and its save
+    // not yet applied.  Rows this pass does not see, or sees as a different object,
+    // settle again.  RuntimeData rows already get a new name each time.
+    const bool loadGate = kKinds[kind].isDoor && Tg().doorLoadGate;
+    const bool trackReload = kKinds[kind].isActor && (Tg().restreamGuard || loadGate);
+    std::vector<int> observed;
+
     for (std::size_t oi = 0; oi < list.size(); ++oi) {
         ue::UObject* o = list[oi];
         const std::string fn = net::FullName(o);
@@ -722,6 +760,17 @@ void WsScan() {
         std::string owner;
         if (!MatchPersistentLevel(fn, &owner)) continue;
         if (!kKinds[kind].isActor && fn.find(owner + ".") == std::string::npos) continue;
+        if (Tg().restreamGuard && trackReload && !ActorHasWorld(o)) continue;
+        // Not observed while loading, so the row stays unsettled (nothing is
+        // published or replayed) and the settle window starts after the load.
+        if (loadGate && DoorSaveLoading(o)) {
+            static StrSet said;
+            if (said.Add(fn)) {
+                net::Log("ws door waits for its save: %s (DoorIsOpen reads %s)", owner.c_str(),
+                         ue::GetBool(o, "DoorIsOpen") ? "true" : "false");
+            }
+            continue;
+        }
 
         for (int fi = 0; fi < fields; ++fi) {
             // [R5-WORLD] the extra fields on watched classes obey the same switch
@@ -775,7 +824,10 @@ void WsScan() {
             // the Lua does -- but it is also the only thing that can hold a
             // settled row open for 50 s, so say it.
             const bool bornReset = (idx0 >= 0) && !prevFnSame;
-            const double born = (prevFnSame && prevBorn != 0.0) ? prevBorn : now;
+            const bool sameObj =
+                prevFnSame &&
+                (!trackReload || static_cast<ue::UObject*>(W().seen[idx0].obj) == o);
+            const double born = (sameObj && prevBorn != 0.0) ? prevBorn : now;
             const bool settled = (now - born) >= kWsSettle;
             if (bornReset && prevBorn != 0.0 && (now - prevBorn) > kWsSettle) {
                 net::Log("ws settle reset %s (row took a new fn after %.1fs: %s)", key.c_str(),
@@ -817,6 +869,7 @@ void WsScan() {
             if (settled && v) MarkTrue(key);
 
             const int idx = RowEnsure(key);
+            if (trackReload) observed.push_back(idx);
             WsRow& row = W().seen[idx];
             row.key = key;
             row.v = settled && v;
@@ -846,6 +899,21 @@ void WsScan() {
                     }
                 }
             }
+        }
+    }
+    if (trackReload) {
+        for (std::size_t i = 0; i < W().seen.size(); ++i) {
+            WsRow& r = W().seen[i];
+            if (r.kind != kind || r.born == 0.0) continue;
+            if (std::find(observed.begin(), observed.end(), static_cast<int>(i)) != observed.end()) {
+                continue;
+            }
+            net::Log("ws row unloaded %s (%s): settles again when it is back", r.key.c_str(),
+                     r.owner.c_str());
+            r.born = 0.0;
+            r.v = false;
+            r.obj = nullptr;
+            gRowKnown[i] = 0;
         }
     }
     W().scans += 1;
@@ -1153,6 +1221,15 @@ void WsApply() {
         }
         if (!net::Valid(W().seen[idx].obj)) continue;
         if (how == 2 && L().state != "ok") continue;  // ledger needs "ok"
+        ue::UObject* actor = WsOwnerActor(W().seen[idx]);
+        if (actor && !ActorHasWorld(actor)) {
+            if (gWsLiveSaid.Add("noworld|" + key)) {
+                net::Log("ws apply wait %s: %s is not in a world%s", key.c_str(),
+                         W().seen[idx].owner.c_str(),
+                         Tg().restreamGuard ? "" : " (RESTREAM_OFF: replaying anyway)");
+            }
+            if (Tg().restreamGuard) continue;
+        }
         left -= 1;
         WsApplyOne(key, W().seen[idx], how);
         // [R6-WORLD] Only call the row "known true" when the property really reads
@@ -2664,6 +2741,11 @@ void TestChest() {
 // with the world. The keys, the peer's view, the ledger file contents and the
 // inventory snapshots are data and survive -- that is the point of the ledger.
 // ---------------------------------------------------------------------------
+void PeerRestarted() {
+    W().liftPeerSeen.Clear();
+    W().chestDone.Clear();   // "<name>#<seq>": the new process counts from 1 again
+}
+
 void Reset() {
     gInited = false;
     Ws2Reset();   // [R5-WORLD] every cached store-A2 UObject* dies with the world

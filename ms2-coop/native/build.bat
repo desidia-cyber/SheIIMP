@@ -132,6 +132,14 @@ if errorlevel 1 goto :policy_failed
 REM [R5-DEATH] end
 
 echo.
+echo Building and running the wire parser test ...
+cl /nologo /EHsc /W3 /O2 /MT /std:c++20 /I"%SRC%" ^
+   "%HERE%tests\test_coop_wire.cpp" /Fe:"%OUT%\test_coop_wire.exe" /Fo:"%OUT%\\" >"%OUT%\test_coop_wire.build.txt" 2>&1
+if errorlevel 1 goto :wire_nocompile
+"%OUT%\test_coop_wire.exe"
+if errorlevel 1 goto :wire_failed
+
+echo.
 echo Building and running the AOB self-check ...
 cl /nologo /EHsc /W3 /O2 /MT /std:c++20 /I"%SRC%" ^
    "%HERE%tests\test_scan.cpp" "%SRC%\ms2_ue.cpp" "%SRC%\ms2_log.cpp" ^
@@ -182,6 +190,15 @@ echo   A failing check above is a rule that no longer matches the owner's three-
 echo   rule.  Do NOT ship this DLL.  Re-run: "%OUT%\test_coop_policy.exe"
 exit /b 1
 REM [R5-DEATH] end
+
+:wire_nocompile
+echo BUILD FAILED: tests\test_coop_wire.cpp does not compile against src\coop_wire.h.
+type "%OUT%\test_coop_wire.build.txt"
+exit /b 1
+
+:wire_failed
+echo BUILD FAILED: the wire parser test failed (see above).
+exit /b 1
 
 :scan_noexe
 echo NOTE: no game exe at "%MS2_EXE%" -- skipped the AOB self-check.

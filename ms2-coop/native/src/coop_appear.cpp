@@ -1301,6 +1301,19 @@ bool ApplyWeapons(const std::string& arr) {
     for (size_t e = 0; e < entries.size(); ++e) {
         assets[e] = net::Find(entries[e].path, true);
         if (!assets[e]) return false;
+        // The path comes off the wire, and a mesh setter given another kind of
+        // object faults inside the engine.
+        const char* want = entries[e].kind == 'K' ? "SkeletalMesh" : "StaticMesh";
+        ue::UClass* cls = ue::FindClass(want);
+        if (toggles().assetGuard && cls && !ue::IsA(assets[e], cls)) {
+            static int logs = 0;
+            if (logs < 8) {
+                ++logs;
+                net::Log("peer weapons: %s is a %s, not a %s -- not applied",
+                         entries[e].path.c_str(), ue::GetClassName(assets[e]).c_str(), want);
+            }
+            return false;
+        }
     }
 
     ClearWeapons();
@@ -1403,7 +1416,7 @@ bool ApplyLook(const std::string& sig) {
     // --- drop every component that is no longer wanted (main.lua:1126) ---
     {
         std::vector<std::string> keepKeys;
-        std::vector<ue::UObject*> keepComps;
+        std::vector<ue::ObjRef> keepComps;
         keepKeys.reserve(a.compKeys.size());
         keepComps.reserve(a.comps.size());
         for (size_t i = 0; i < a.compKeys.size(); ++i) {
@@ -1415,7 +1428,7 @@ bool ApplyLook(const std::string& sig) {
                 continue;
             }
             keepKeys.push_back(key);
-            keepComps.push_back(c);
+            keepComps.push_back(a.comps[i]);
         }
         a.compKeys.swap(keepKeys);
         a.comps.swap(keepComps);

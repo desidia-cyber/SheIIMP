@@ -2299,7 +2299,12 @@ void Start() {
         return;
     }
 
-    InstallVetoHooks();
+    // [AUDIT-THREAD] Start() runs on the DLL's worker thread (coop::Start), and
+    // InstallVetoHooks resolves classes, walks FindAllOf and calls Conv_StringToName
+    // through ProcessEvent -- engine work that belongs on the game thread.  Only arm
+    // it here; MaintainHooks (15 Hz, game thread, gameplay only) installs everything
+    // on its first pass, long before a death or a boss hold can need a veto.
+    g_hooksInstalled = true;
 
     net::Log("death: rules debuffs=%d maxStacks=%d hp=%d%% shell=%d%% delay=%ds+%ds/stack "
              "payPenalty=%d bossHold=%d",
@@ -2593,7 +2598,7 @@ void MissingReviveWatchdog() {
 // game's own numbers rather than from an enum that does not move (run 2).
 void LogHealthTable(const char* why) {
     DeathState& D = state().death;
-    UObject* hc = ue::IsValid(D.healthComp) ? D.healthComp : HealthCompOf(net::Pawn());
+    UObject* hc = ue::IsValid(D.healthComp) ? D.healthComp.Get() : HealthCompOf(net::Pawn());
     if (!ue::IsValid(hc)) return;
     float hp = 0.0f, maxHp = 0.0f, shell = 0.0f, maxShell = 0.0f, norm = 0.0f, shellNorm = 0.0f;
     bool dead = false;
@@ -2925,7 +2930,7 @@ void Tick2() {
     // caught the old early-return leaving a wiped player at 90 % max health for good.)
     if (D.stacks <= 0 && !D.maxHealth.have && !D.maxShell.have) return;
 
-    UObject* hc = ue::IsValid(D.healthComp) ? D.healthComp : HealthCompOf(net::Pawn());
+    UObject* hc = ue::IsValid(D.healthComp) ? D.healthComp.Get() : HealthCompOf(net::Pawn());
     if (!ue::IsValid(hc)) return;
     UObject* set = nullptr;
     if (!PropObj(hc, "HealthSet", &set)) return;
@@ -3047,7 +3052,7 @@ std::string Status() {
     // getter) and the raw death-state byte.  One call each, at 2 Hz.
     float maxHp = 0.0f;
     float maxShell = 0.0f;
-    UObject* hc = ue::IsValid(D.healthComp) ? D.healthComp : HealthCompOf(net::Pawn());
+    UObject* hc = ue::IsValid(D.healthComp) ? D.healthComp.Get() : HealthCompOf(net::Pawn());
     if (ue::IsValid(hc)) {
         CallFloat(hc, "GetMaxHealth", &maxHp);
         CallFloat(hc, "GetMaxShellHealth", &maxShell);
@@ -3215,7 +3220,7 @@ bool OnCommand(const std::string& cmd, const std::string& rest) {
     if (cmd == "dstate") {
         LogState("dstate");
         // Also say what the engine looks like for the two things the policy needs.
-        UObject* hc = ue::IsValid(D.healthComp) ? D.healthComp : HealthCompOf(net::Pawn());
+        UObject* hc = ue::IsValid(D.healthComp) ? D.healthComp.Get() : HealthCompOf(net::Pawn());
         int st = 0;
         bool readable = false;
         if (hc) st = ReadDeathState(hc, &readable);

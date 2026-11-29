@@ -310,12 +310,24 @@ extern int g_localLogged;
 // ---------------------------------------------------------------------------
 // Native detour on USpartaHitPayload::ApplyPayloadInstigator
 // ---------------------------------------------------------------------------
-void DetourApplyPayloadInstigator(void* self, void* targetRaw, void* instigatingASCRaw,
-                                  const void* hitResult, void* damageCauserRaw,
-                                  const void* effectContext) {
-    g_callCount.fetch_add(1, std::memory_order_relaxed);
+// The engine's own function, plus whether we reached it -- so a failure in our code
+// can neither swallow a hit nor apply it twice.
+struct OrigApply {
+    void* self; void* target; void* asc; const void* hit; void* causer; const void* ctx;
+    bool called = false;
+    bool inside = false;
+    void operator()() {
+        called = true;
+        inside = true;
+        if (g_origApply) g_origApply(self, target, asc, hit, causer, ctx);
+        inside = false;
+    }
+};
+
+void HitDetourBody(void* self, void* targetRaw, void* instigatingASCRaw,
+                   const void* hitResult, void* damageCauserRaw, OrigApply& orig) {
     if (tl_inRemoteApply || !state().toggles.hitHook || !self || !targetRaw) {
-        if (g_origApply) g_origApply(self, targetRaw, instigatingASCRaw, hitResult, damageCauserRaw, effectContext);
+        orig();
         return;
     }
 
@@ -325,7 +337,7 @@ void DetourApplyPayloadInstigator(void* self, void* targetRaw, void* instigating
     UObject* causer = reinterpret_cast<UObject*>(damageCauserRaw);
 
     if (!Live(payload) || !Live(target)) {
-        if (g_origApply) g_origApply(self, targetRaw, instigatingASCRaw, hitResult, damageCauserRaw, effectContext);
+        orig();
         return;
     }
 
@@ -367,9 +379,7 @@ void DetourApplyPayloadInstigator(void* self, void* targetRaw, void* instigating
     }
 
     // Let the game execute the real hit calculation and application first
-    if (g_origApply) {
-        g_origApply(self, targetRaw, instigatingASCRaw, hitResult, damageCauserRaw, effectContext);
-    }
+    orig();
 
     // Only transmit hits when we are in an active co-op session
     if (!state().peer.present || state().puppet.phase != Phase::Sync) return;
@@ -412,6 +422,28 @@ void DetourApplyPayloadInstigator(void* self, void* targetRaw, void* instigating
         QueueLook(target, key, "local", 0);
     }
     EnqueueHit(key, (double)dmg, (double)poise, (double)brk, react, (int)dir, loc, flags, pcls);
+}
+
+// The engine calls us natively, so a C++ exception of ours (bad_alloc, a library
+// throw) must not travel into it.
+void DetourApplyPayloadInstigator(void* self, void* targetRaw, void* instigatingASCRaw,
+                                  const void* hitResult, void* damageCauserRaw,
+                                  const void* effectContext) {
+    g_callCount.fetch_add(1, std::memory_order_relaxed);
+    OrigApply orig{self, targetRaw, instigatingASCRaw, hitResult, damageCauserRaw, effectContext};
+    try {
+        HitDetourBody(self, targetRaw, instigatingASCRaw, hitResult, damageCauserRaw, orig);
+    } catch (...) {
+        if (orig.inside) throw;   // the engine's own exception is not ours to eat
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            OutputDebugStringA("[CoopMod] hithook: C++ exception inside the hit detour\n");
+        }
+        // A veto returns without throwing, so not having reached the engine here
+        // means the hit was never applied: apply it now.
+        if (!orig.called) orig();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -916,6 +948,8 @@ void Tick2() {
         g_outQueue.pop_front();
     }
 }
+
+void PeerRestarted() { g_lastRxSeq = 0; }
 
 void Reset() {
     g_outQueue.clear();

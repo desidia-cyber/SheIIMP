@@ -48,6 +48,16 @@ double Mono() {
 
 bool Live(UObject* o) { return o != nullptr && ue::IsValid(o); }
 
+// [AUDIT-HOOKS] The hook detour matches on the UFunction's NAME only, so a hook on
+// "BPC_PhotographyMode_C.Pause" also receives MovieSceneSequencePlayer.Pause,
+// MediaPlayer.Pause, every ability's K2_OnEndAbility, ... Each callback below must
+// first check that |self| really is the class it was written for.
+bool IsInstanceOf(UObject* o, const char* clsName) {
+    if (!Live(o)) return false;
+    ue::UClass* c = ue::FindClass(clsName);
+    return c != nullptr && ue::IsA(o, c);
+}
+
 std::string EscapeStr(const std::string& s) {
     std::string out;
     out.reserve(s.size());
@@ -279,9 +289,10 @@ bool       g_useXformOverride = false;
 double     g_xformClearUntil = 0.0; // keep sending active=0 for 2s after detransform
 
 XformState g_peerXform;
+double     g_peerXformAt = 0.0;    // Mono() of the peer's last "xform"
 bool       g_peerNonHumanoid = false;
 bool       g_peerHideBody = false;
-UObject*   g_peerXformStaticComp = nullptr;
+ue::ObjRef g_peerXformStaticComp;
 std::string g_peerXformStaticApplied;
 
 // Player Clones & Summons (local & peer)
@@ -313,7 +324,7 @@ bool      g_useLuteOverride = false;
 LuteState g_peerLute;
 double g_luteClearUntil = 0.0;
 double g_peerLuteSeenAt = 0.0;
-UObject* g_peerLuteAudioComp = nullptr;
+ue::ObjRef g_peerLuteAudioComp;
 std::string g_peerLuteAudioPath;
 std::vector<UObject*> g_peerGroovingDetectors;
 
@@ -590,8 +601,11 @@ void OnTriggerPairedAnimation(UObject*, UFunction* fn, void* parms) {
 // Catches enemy executions that may bypass BPFL_Utility_C.TriggerPairedAnimation.
 void OnPlayerExecutionActivate(UObject* self, UFunction*, void*) {
     if (tl_replaying || !state().toggles.fxGrabs || !state().peer.present || !Live(self)) return;
+    // K2_ActivateAbilityFromEvent fires for EVERY gameplay ability (enemies' too).
+    if (!IsInstanceOf(self, "GA_Player_ExecutionBase_C")) return;
     UObject* pawn = net::Pawn();
     if (!Live(pawn)) return;
+    if (!IsAbilityOwnedByPawn(self, pawn)) return;
     // EventData (FGameplayEventData) at property "Event Data" contains Target @0x18 or Instigator @0x10
     int32_t edOff = ue::PropOffset(self, "Event Data");
     if (edOff < 0) return;
@@ -1543,8 +1557,11 @@ bool BothInPhotoMode() {
 }
 
 // HookPreSkip on BPC_PhotographyMode_C.Pause / TogglePause / SetTimeDilationPreset
-bool OnPhotoModePauseOrSlomoVeto(UObject*, UFunction* fn, void*) {
+bool OnPhotoModePauseOrSlomoVeto(UObject* self, UFunction* fn, void*) {
     if (!state().toggles.fxGrabs || !state().peer.present) return false; // solo: untouched
+    // "Pause" / "TogglePause" are generic names (MovieSceneSequencePlayer.Pause,
+    // MediaPlayer.Pause, pause-menu widgets): veto ONLY the photomode component's.
+    if (!IsInstanceOf(self, "BPC_PhotographyMode_C")) return false;
     // Mutual co-op photomode: Host is authoritative for pause/slomo (guest follows host via ApplyPeerPhotoMode)
     if (BothInPhotoMode() && state().local.role == "host") return false;
     ++g_photoVeto;
@@ -1561,7 +1578,10 @@ bool OnPhotoModePauseOrSlomoVeto(UObject*, UFunction* fn, void*) {
 // HookPre on BPC_PhotographyMode_C.DeactivatePhotoMode
 // Immediately clear our active flag and unpause so CameraBlendOutTime cannot be
 // frozen by a mutual pause or ping-ponged back into paused=1.
-void OnPhotoModeDeactivate(UObject*, UFunction*, void*) {
+void OnPhotoModeDeactivate(UObject* self, UFunction*, void*) {
+    // Solo / FX_GRABS_OFF: the game's own photomode exit is left alone.
+    if (!state().toggles.fxGrabs || !state().peer.present) return;
+    if (!IsInstanceOf(self, "BPC_PhotographyMode_C")) return;
     g_photoDeactivatingUntil = Mono() + 2.5;
     if (IsGamePausedNow()) SetGamePausedSafe(false);
     if (std::fabs((double)GetGlobalTimeDilationNow() - 1.0) > 0.02) SetGlobalTimeDilationSafe(1.0f);
@@ -1726,17 +1746,25 @@ void SampleLocalScriptedMove() {
 // ===========================================================================
 // Stance & Airborne Sync (ADS Aiming, Active Block, Falling, Scythe Stance)
 // ===========================================================================
+// Press and Release share the FName "SpartaAbilityCommitted" (one hook slot), and that
+// name fires for every Sparta ability; K2_OnEndAbility fires for every ability.  So
+// each callback checks the ability's class before it touches the block latch --
+// without that, any ability the player commits/ends cleared the latch, and Press
+// (registered first) used to be replaced outright by Release.
 void OnActiveBlockPress(UObject* self, UFunction*, void*) {
-    if (Live(self) && !IsAbilityOwnedByPawn(self, net::Pawn())) return;
+    if (!IsInstanceOf(self, "GA_Action_ActiveBlock_Press_C")) return;
+    if (!IsAbilityOwnedByPawn(self, net::Pawn())) return;
     g_localBlockHeld = true;
     g_localBlockPressedAt = Mono();
 }
 void OnActiveBlockRelease(UObject* self, UFunction*, void*) {
-    if (Live(self) && !IsAbilityOwnedByPawn(self, net::Pawn())) return;
+    if (!IsInstanceOf(self, "GA_Action_ActiveBlock_Release_C")) return;
+    if (!IsAbilityOwnedByPawn(self, net::Pawn())) return;
     g_localBlockHeld = false;
 }
 void OnActiveBlockEnd(UObject* self, UFunction*, void*) {
-    if (Live(self) && !IsAbilityOwnedByPawn(self, net::Pawn())) return;
+    if (!IsInstanceOf(self, "GA_ActiveBlock_C")) return;
+    if (!IsAbilityOwnedByPawn(self, net::Pawn())) return;
     g_localBlockHeld = false;
 }
 
@@ -1850,13 +1878,15 @@ void RecordLocalShellMemory(bool active, const std::string& clsPath) {
 
 void OnShellMemoryStart(UObject* self, UFunction*, void*) {
     if (tl_replaying || !state().toggles.fxGrabs || !state().peer.present || !Live(self)) return;
+    if (!IsInstanceOf(self, "BP_ShellMemoryHandler_C")) return;   // name-keyed hook
     std::string handlerTail = net::Tail(self);
     if (handlerTail.empty()) handlerTail = ue::GetClassName(self);
     RecordLocalShellMemory(true, handlerTail);
 }
 
-void OnShellMemoryEnd(UObject*, UFunction*, void*) {
+void OnShellMemoryEnd(UObject* self, UFunction*, void*) {
     if (tl_replaying || !state().toggles.fxGrabs) return;
+    if (!IsInstanceOf(self, "BP_ShellMemoryHandler_C")) return;   // name-keyed hook
     RecordLocalShellMemory(false, "");
 }
 
@@ -1890,13 +1920,14 @@ void ApplyPeerShellMemory(bool active, int seq, const std::string& handlerTail) 
 
     if (active && !g_localMem.active && handlerTail.find("TEST_") != 0) {
         // Pull partner into the matching Shell Memory handler (exact tail match first,
-        // fallback to nearest handler within 3500 uu of local pawn).
+        // fallback to the handler within 3500 uu of local pawn, but only when there is
+        // exactly one there -- with several, "nearest" could start the wrong memory).
         UObject* pawn = net::Pawn();
         const bool hasPawn = Live(pawn);
         const Vec3 ploc = hasPawn ? net::Loc(pawn) : Vec3{};
         UObject* matched = nullptr;
         UObject* nearest = nullptr;
-        double bestD = 3500.0;
+        int inRange = 0;
         for (UObject* h : ue::FindAllOf("BP_ShellMemoryHandler_C")) {
             if (!Live(h)) continue;
             UObject* cur = nullptr;
@@ -1907,11 +1938,14 @@ void ApplyPeerShellMemory(bool active, int seq, const std::string& handlerTail) 
                 matched = h;
             }
             if (hasPawn) {
-                const double d = coop::Dist(ploc, net::Loc(h));
-                if (d < bestD) { bestD = d; nearest = h; }
+                if (coop::Dist(ploc, net::Loc(h)) < 3500.0) { ++inRange; nearest = h; }
             }
         }
-        UObject* target = Live(matched) ? matched : nearest;
+        UObject* target = Live(matched) ? matched : (inRange == 1 ? nearest : nullptr);
+        if (!Live(target) && inRange > 1) {
+            net::Log("fx_grabs: no handler named %s and %d in range -- not starting a guess",
+                     handlerTail.c_str(), inRange);
+        }
         if (Live(target)) {
             if (UFunction* fnStart = ue::FindFunction(target, "StartMemory")) {
                 tl_replaying = true;
@@ -2145,6 +2179,13 @@ void Tick15() {
     SampleLocalStance();
 
     const double now = Mono();
+    // The peer sends "xform" on every packet while transformed (and active=0 for a
+    // while after).  Silence this long means that ending was lost or the link died:
+    // do not keep the partner a hidden / non-humanoid body forever.
+    if (g_peerXform.active && now - g_peerXformAt > 5.0) {
+        net::Log("fx_grabs: peer xform went stale -- restoring the partner's body");
+        ApplyPeerXform(XformState{});
+    }
     while (!g_projQ.empty() && now - g_projQ.front().at > kTxRepeatSecs) g_projQ.pop_front();
     while (!g_grabQ.empty() && now - g_grabQ.front().at > kTxRepeatSecs) g_grabQ.pop_front();
     while (!g_vfxQ.empty()  && now - g_vfxQ.front().at  > kTxRepeatSecs) g_vfxQ.pop_front();
@@ -2239,6 +2280,12 @@ void Tick2() {
     SampleLocalTransform();
     SampleLocalLute();
     SampleLocalShellMemory();
+}
+
+void PeerRestarted() {
+    g_lastRxProjSeq = 0; g_lastRxGrabSeq = 0; g_lastRxVfxSeq = 0;
+    g_lastRxMemSeq = 0;
+    g_lastRxFpSeq = 0;
 }
 
 void Reset() {
@@ -2463,6 +2510,7 @@ void OnPeerLine(const std::string& line) {
             xf.tag = t[1];
             xf.staticMesh = t[2];
             xf.bodyHidden = (std::atoi(t[3].c_str()) != 0);
+            g_peerXformAt = Mono();
             ApplyPeerXform(xf);
         }
     }

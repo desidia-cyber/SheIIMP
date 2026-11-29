@@ -309,7 +309,7 @@ std::string g_fakeCineName = "FAKE_SEQUENCE";
 int g_subWidgetLogged = 0;
 bool g_subShown = false;
 std::string g_subText;
-ue::UObject* g_cineActor = nullptr;
+ue::ObjRef g_cineActor;
 int g_cineSeq = -1;
 int g_replayStarts = 0;
 bool g_cineInitiator = false;      // we play the sequence this map authored; the peer replays
@@ -661,23 +661,29 @@ bool WriteChoice(const std::string& tag) {
     return ue::WriteMem(reinterpret_cast<std::uint8_t*>(q) + off, &n, sizeof(n));
 }
 
+// Set when the partner relaunched: its next "ct" is news even if its counter
+// happens to equal the one we last took.
+bool g_peerCtFresh = false;
+
 // Apply the peer's dialogue outcome when it is news (the listener never applies
 // anything else from a conversation: the game's own sync carries tags and quests).
 void ApplyOutcome() {
     dialog::State& s = D();
     if (s.peerOutSeq < 0 || !TG().dlgEnabled) return;
-    if (s.peerOutSeq == s.outSeq) return;
+    if (s.peerOutSeq == s.outSeq && !g_peerCtFresh) return;
     if (s.peerChoice.empty()) return;
     if (!std::isalnum((unsigned char)s.peerChoice[0])) return;
     std::string mine;
     ReadChoice(&mine);
     if (mine == s.peerChoice) {
         s.outSeq = s.peerOutSeq;
+        g_peerCtFresh = false;
         return;
     }
     if (WriteChoice(s.peerChoice)) {
         ++s.applies;
         s.outSeq = s.peerOutSeq;
+        g_peerCtFresh = false;
         net::Log("dlg: applied the peer's dialogue outcome PlayerChoice=%s (was %s)",
                  s.peerChoice.c_str(), mine.empty() ? "-" : mine.c_str());
     } else if (s.fail < 5) {
@@ -1199,7 +1205,7 @@ void RestoreCinematicPresentation(const char* why) {
     if (Now() - lastAt < 0.5) return;
     lastAt = Now();
 
-    ue::UObject* actor = Valid(g_cineActor) ? g_cineActor : FindCinematicActor(g_cineHoldName);
+    ue::UObject* actor = Valid(g_cineActor) ? g_cineActor.Get() : FindCinematicActor(g_cineHoldName);
     int ran = 0;
     if (Valid(actor)) {
         const char* fns[] = {"RemoveSkipInput", "UnhidePlayerAndWeapons", "ResetPlayerMovement",
@@ -1336,8 +1342,19 @@ int PeerKind() { return D().peer.active ? D().peer.kind : 0; }
 void PeerKeepAlive() {
     if (Now() - g_lastApplyAt < 0.15) return;
     std::string line;
-    if (!net::ReadLine("peer_" + state().local.peer + ".txt", &line) || line.empty()) return;
-    if (net::HasRdy0(line)) return;
+    if (TG().dlgPeek) {
+        static unsigned cursor = 0;
+        if (!net::PeekPeerLine(&line, &cursor)) return;
+        static int logs = 0;
+        if (steam::IsActive() && logs < 12) {
+            ++logs;
+            net::Log("dlg: keep-alive read the newest queued datagram (apply step held %.2fs)",
+                     Now() - g_lastApplyAt);
+        }
+    } else {
+        if (!net::ReadLine("peer_" + state().local.peer + ".txt", &line) || line.empty()) return;
+        if (net::HasRdy0(line)) return;
+    }
     OnPeerLine(line);
     // The FRIEND'S BODY STATE is the other thing a hold may starve: after a cutscene end
     // both clients arm a 5 s local hold (Ready() sees the unhide as "not ready"), and the
@@ -1402,6 +1419,11 @@ void Start() {
              "outcome, cinematics and the dialogue vote travel on "
              "\"dl\"/\"ct\"/\"ci\"/\"dv\"/\"dr\"",
              TG().dlgEnabled ? 0 : 1, TG().cineEnabled ? 0 : 1);
+}
+
+void PeerRestarted() {
+    D().peerOutSeq = -1;   // wait for a "ct" from the new process
+    g_peerCtFresh = true;
 }
 
 void Reset() {
@@ -2381,7 +2403,23 @@ void OnPeerLine(const std::string& line) {
     dialog::State& s = D();
     std::string sec;
 
-    const bool hasDl = TG().dlgEnabled && net::Section(line, "dl", &sec);
+    // The keep-alive reads the NEWEST datagram while older ones are still queued; when
+    // ApplyPeer then works through them they must not move dialogue state back (a
+    // finished cutscene starting again).  "sq" only rises within one peer process
+    // ("ses").  Votes are tallied per node and stay accepted from any packet.
+    bool stale = false;
+    int64_t ses = 0, sq = 0;
+    if (TG().dlgPeek && net::KvInt(line, "ses", &ses) && ses != 0 && net::KvInt(line, "sq", &sq)) {
+        static int64_t lastSes = 0, lastSq = 0;
+        if (ses == lastSes && sq < lastSq) {
+            stale = true;
+        } else {
+            lastSes = ses;
+            lastSq = sq;
+        }
+    }
+
+    const bool hasDl = !stale && TG().dlgEnabled && net::Section(line, "dl", &sec);
     if (hasDl) {
         const std::vector<std::string> t = Tokens(sec);
         if (t.size() >= 2) {
@@ -2405,7 +2443,7 @@ void OnPeerLine(const std::string& line) {
         }
     }
 
-    if (TG().cineEnabled && net::Section(line, "ci", &sec)) {
+    if (!stale && TG().cineEnabled && net::Section(line, "ci", &sec)) {
         const std::vector<std::string> t = Tokens(sec);
         if (t.size() >= 2) {
             const int active = ToInt(t[0], 0);
@@ -2484,7 +2522,7 @@ void OnPeerLine(const std::string& line) {
         }
     }
 
-    if (TG().dlgEnabled && net::Section(line, "ct", &sec)) {
+    if (!stale && TG().dlgEnabled && net::Section(line, "ct", &sec)) {
         const std::vector<std::string> t = Tokens(sec);
         if (t.size() >= 2) {
             s.peerOutSeq = ToInt(t[0], -1);
@@ -2518,7 +2556,7 @@ void OnPeerLine(const std::string& line) {
     }
 
     // the owner's resolution
-    if (TG().dlgEnabled && net::Section(line, "dr", &sec)) {
+    if (!stale && TG().dlgEnabled && net::Section(line, "dr", &sec)) {
         const std::vector<std::string> t = Tokens(sec);
         if (t.size() >= 4) {
             const int dseq = ToInt(t[0], -1);
@@ -2972,7 +3010,7 @@ void CmdCineHold(const std::string& rest) {
 
 // cinestop -- the game's own abort, so the harness can end a cutscene it started
 void CmdCineStop(const std::string&) {
-    ue::UObject* actor = Valid(g_cineActor) ? g_cineActor : FindCinematicActor("");
+    ue::UObject* actor = Valid(g_cineActor) ? g_cineActor.Get() : FindCinematicActor("");
     if (!Valid(actor)) {
         net::Log("cinestop: nothing to stop");
         return;
