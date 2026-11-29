@@ -1,4 +1,4 @@
-# ShellMP — Mortal Shell II Co-op Mod (v1.1.1)
+# ShellMP — Mortal Shell II Co-op Mod (v1.1.2)
 
 Native drop-in 2-player co-op mod (`dxgi.dll`) for Mortal Shell II (UE 5.6, Day1 and Nov 2026 builds).
 No UE4SS, no Python, no external relay, no injector. Just drop `dxgi.dll` next to `MortalShell2-Win64-Shipping.exe`, launch the game normally, and press F9 to open the in-game CO-OP menu.
@@ -26,6 +26,10 @@ Copy `files\dxgi.dll` into:
 ```
 Note: Do not run UE4SS (`dwmapi.dll` / `UE4SS.dll`) alongside `dxgi.dll` — the two hook layers will conflict. `Install.ps1` disables UE4SS automatically if present.
 
+## Updating from an earlier version
+
+Both players must update. Then delete `coop\ws_ledger_*.txt` in `<GameDir>\MortalShell2\Binaries\Win64\` on both PCs: an older version may have recorded a closed door there as open.
+
 ## How to Play (In-Game F9 Menu)
 
 1. Launch Mortal Shell II normally on both PCs and load your save.
@@ -46,7 +50,7 @@ Note: Do not run UE4SS (`dwmapi.dll` / `UE4SS.dll`) alongside `dxgi.dll` — the
 
 Settings persist automatically in `MS2Coop-Net.ini` next to `dxgi.dll`.
 
-## Features (v1.1.1)
+## Features (v1.1.2)
 
 - In-DLL Steam P2P & LAN UDP + F9 HUD Menu: Password-keyed Steam lobbies (20,000-round SHA-256) and direct LAN UDP fallback; DX12-safe UE5 HUD rendering.
 - Full Player Puppet, Stance & Appearance Sync: Position, velocity, facing, locomotion, falling/airborne, sidearm ADS aiming stances, active block/guard, Clockwork Scythe stance, montages (including looping story/sitting poses and dialogue emotes), Shell mesh swaps, weapons, masks, clothing, skins, traversal wall-squeeze & sliding/skydive 3D rotation, query-only capsule collision, footstep foley, active Seal & Harden stone-form, animal/object transformations, knocked-out Shell husks, and player clones / ally & Shell summons.
