@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <type_traits>
 #include <string>
 #include <vector>
 
@@ -172,6 +173,32 @@ int32_t    PropSize(UObject* o, const char* name);        // ElementSize, -1 if 
 // UE pads the parameter block, so ParmsSize cannot answer that question.
 int32_t    PropSizeStruct(UStruct* st, const char* name);
 
+// A cached object pointer that remembers WHICH object it was.  IsValid alone cannot
+// tell when a destroyed object's memory and array slot have been handed to a new
+// object: the pointer passes and the caller writes into a stranger.  Use this for
+// pointers kept across frames.  It reads as nullptr once the memory at the address
+// identifies itself as something else; a merely destroyed object still reads as its
+// old pointer, which IsValid rejects as before.
+class ObjRef {
+public:
+    ObjRef() = default;
+    ObjRef(UObject* o) { Assign(o); }
+    ObjRef& operator=(UObject* o) { Assign(o); return *this; }
+    operator UObject*() const;
+    UObject* Get() const { return *this; }
+
+private:
+    void Assign(UObject* o);
+    UObject* p_ = nullptr;
+    int32_t  index_ = -1;
+    uint64_t name_ = 0;
+};
+
+// Property offset and ElementSize in one cached lookup.  False when absent.
+bool PropSlot(UObject* o, const char* name, int32_t& off, int32_t& size);
+// Logs (once per property) a Get/Set whose C++ type does not fit the property.
+void NoteSizeMismatch(UObject* o, const char* prop, int32_t want, int32_t have);
+
 template <class T>
 bool Get(UObject* o, const char* prop, T& out) {
     // IsValid first: a cached pointer from an earlier frame may name a destroyed
@@ -179,17 +206,54 @@ bool Get(UObject* o, const char* prop, T& out) {
     // return whatever now lives there.  (It also rejects a stale pointer that a
     // garbage collection has since re-used.)
     if (!IsValid(o)) return false;
-    const int32_t off = PropOffset(o, prop);
-    if (off < 0) return false;
-    return ReadMem(reinterpret_cast<const uint8_t*>(o) + off, &out, sizeof(T));
+    int32_t off = -1, size = 0;
+    if (!PropSlot(o, prop, off, size)) return false;
+    const uint8_t* at = reinterpret_cast<const uint8_t*>(o) + off;
+    // A wider C++ type than the property would read whatever sits next to it.
+    if constexpr (std::is_integral_v<T> || std::is_enum_v<T>) {
+        if (size > 0 && (size_t)size < sizeof(T)) {
+            NoteSizeMismatch(o, prop, (int32_t)sizeof(T), size);
+            T v{};
+            if (!ReadMem(at, &v, (size_t)size)) return false;   // zero-extends
+            out = v;
+            return true;
+        }
+    } else if constexpr (std::is_floating_point_v<T>) {
+        if ((size == 4 || size == 8) && (size_t)size != sizeof(T)) {
+            NoteSizeMismatch(o, prop, (int32_t)sizeof(T), size);
+            if (size == 4) { float f = 0; if (!ReadMem(at, &f, 4)) return false; out = (T)f; }
+            else           { double d = 0; if (!ReadMem(at, &d, 8)) return false; out = (T)d; }
+            return true;
+        }
+    } else {
+        // a struct: reading is harmless to the game, so only say so
+        if (size > 0 && (size_t)size < sizeof(T)) NoteSizeMismatch(o, prop, (int32_t)sizeof(T), size);
+    }
+    return ReadMem(at, &out, sizeof(T));
 }
 
 template <class T>
 bool Set(UObject* o, const char* prop, const T& v) {
+    static_assert(!std::is_same_v<T, ObjRef>, "pass ref.Get(), or Set<UObject*>");
     if (!IsValid(o)) return false;
-    const int32_t off = PropOffset(o, prop);
-    if (off < 0) return false;
-    return WriteMem(reinterpret_cast<uint8_t*>(o) + off, &v, sizeof(T));
+    int32_t off = -1, size = 0;
+    if (!PropSlot(o, prop, off, size)) return false;
+    uint8_t* at = reinterpret_cast<uint8_t*>(o) + off;
+    // Never write past the property: that is somebody else's field.
+    if constexpr (std::is_floating_point_v<T>) {
+        if ((size == 4 || size == 8) && (size_t)size != sizeof(T)) {
+            NoteSizeMismatch(o, prop, (int32_t)sizeof(T), size);
+            if (size == 4) { const float f = (float)v; return WriteMem(at, &f, 4); }
+            const double d = (double)v;
+            return WriteMem(at, &d, 8);
+        }
+    }
+    if (size > 0 && (size_t)size < sizeof(T)) {
+        NoteSizeMismatch(o, prop, (int32_t)sizeof(T), size);
+        if constexpr (std::is_integral_v<T> || std::is_enum_v<T>) return WriteMem(at, &v, (size_t)size);
+        else return false;
+    }
+    return WriteMem(at, &v, sizeof(T));
 }
 
 // Booleans need their own reader.  A UE bool property occupies ONE BIT of a byte
@@ -207,6 +271,12 @@ UObject* GetCDO(UClass* c);
 // signature was recovered for it); it comes from this build's RVA and is validated
 // before being returned -- a wrong global yields nullptr, never a bad pointer.
 UObject* GetWorld();
+
+// The object's own virtual UObject::GetWorld (vtable +0x180 in this build), the
+// call the game's world-context functions make.  Guarded; nullptr on any fault.
+// The slot is not AOB-verified: compare it with GetWorld() on a live actor before
+// trusting a nullptr from it.
+UObject* VirtualGetWorld(UObject* o);
 
 // ---------------------------------------------------------------------------
 // Strings: FName -> "the bytes FName::ToString() gives", FString/FText -> utf8.
@@ -295,6 +365,7 @@ struct Params {
 
     template <class T>
     void Set(const char* name, const T& v) {
+        static_assert(!std::is_same_v<T, ObjRef>, "pass ref.Get(), or Set<UObject*>");
         const int32_t off = offset_of(name);
         if (off < 0 || off + (int32_t)sizeof(T) > size_) return;
         WriteMem(buf_ + off, &v, sizeof(T));

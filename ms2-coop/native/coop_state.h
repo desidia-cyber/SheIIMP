@@ -68,6 +68,7 @@
 // state().death without re-declaring the vocabulary, and so the SAME header the
 // unit test checks is the one the DLL ships.
 #include "coop_policy.h"
+#include "ms2_ue.h"   // ue::ObjRef for the cached actor pointers below
 // [R5-DEATH] end
 
 // The engine-access layer. Only forward declarations are needed here; the
@@ -383,6 +384,18 @@ struct Toggles {
     // [R5-WORLD] end
     bool qsEnabled      = true;  // !QS_OFF.txt
     bool dlEnabled      = true;  // !DL_OFF.txt
+    // A world actor that streamed out and back in settles again before a replay, and
+    // nothing is replayed onto one that is not in a world (coop_world.cpp).
+    bool restreamGuard  = true;  // !RESTREAM_OFF.txt
+    // The dialogue keep-alive also reads the newest queued Steam/LAN datagram, and
+    // older ones applied after it no longer move dialogue state backwards.
+    bool dlgPeek        = true;  // !DLGPEEK_OFF.txt
+    // A cached asset pointer must still be the same object, and a peer's weapon
+    // mesh must be of the mesh class it is applied as.
+    bool assetGuard     = true;  // !ASSETGUARD_OFF.txt
+    // A hub door is neither published nor replayed until its own save component
+    // has loaded; before that it shows its class default, which is "open".
+    bool doorLoadGate   = true;  // !DOORLOAD_OFF.txt
     bool liftEnabled    = true;  // !LIFT_OFF.txt
     bool chestEnabled   = true;  // !CHEST_OFF.txt
     bool mirrorEnabled  = true;  // !MIRROR_OFF.txt
@@ -541,9 +554,9 @@ struct PeerState {
 // owner: coop_puppet  (main.lua:188-606, 1607-1765, 3738-3811)
 // ---------------------------------------------------------------------------
 struct PuppetState {
-    ue::UObject* actor = nullptr;      // the summoned BP_PlayerCharacter_C we drive
-    ue::UObject* mesh = nullptr;       // ANIM_MESH: its skeletal mesh component
-    ue::UObject* puppetMesh = nullptr; // PUPPET_MESH: cached component
+    ue::ObjRef actor;      // the summoned BP_PlayerCharacter_C we drive
+    ue::ObjRef mesh;       // ANIM_MESH: its skeletal mesh component
+    ue::ObjRef puppetMesh; // PUPPET_MESH: cached component
     std::string appliedBody;           // APPLIED_BODY (shell path currently on the mesh)
     bool bodyReady = false;            // BODY_STATE == "ready"
     int bodyAttempts = 0;
@@ -646,7 +659,7 @@ struct AppearState {
     // vectors keyed by the raw "p=..." payload, because this header cannot use
     // <map>. Lookups are linear over <= kLookMaxParts entries.
     std::vector<std::string> compKeys;
-    std::vector<ue::UObject*> comps;
+    std::vector<ue::ObjRef> comps;
     std::vector<std::string> pendKeys;
     std::vector<std::string> pendMats;
     ue::UObject* owner = nullptr; // LOOK.owner (the puppet the parts belong to)
@@ -657,7 +670,7 @@ struct AppearState {
     ue::UObject* silenced = nullptr;
 
     // weapons (peer side)
-    std::vector<ue::UObject*> weaponComps;
+    std::vector<ue::ObjRef> weaponComps;
     std::vector<std::string> weaponSockets;   // parallel to weaponComps (re-attach check)
     std::string weaponsApplied;   // WEAPON.applied
     double weaponRetryAt = 0.0;
@@ -670,7 +683,7 @@ struct AppearState {
 // owner: coop_combat  (main.lua:1192-1408, 1766-1935, 3808-3956)
 // ---------------------------------------------------------------------------
 struct NpcEntry {
-    ue::UObject* actor = nullptr;
+    ue::ObjRef actor;
     std::string tail;      // the cross-client key (SPN_ALIAS applied)
     std::string cls;       // GetFullName(GetClass())
     Vec3 pos;
@@ -695,7 +708,7 @@ struct PeerClaim {
 };
 
 struct MirrorEntry {
-    ue::UObject* actor = nullptr;
+    ue::ObjRef actor;
     int savedMode = 1;
     std::string mont;      // last montage path we played
     double seen = 0.0;     // net::Now() of the last drive
@@ -753,7 +766,7 @@ struct WsRow {
     bool v = false;             // known value
     int kind = 0;               // index into the WS_KINDS table
     int field = 0;              // field index inside that kind
-    ue::UObject* obj = nullptr;
+    ue::ObjRef obj;
     std::string owner;          // actor name under PersistentLevel
     double born = 0.0;          // net::Now() when first seen -> the 8 s settle gate
     std::string fn;             // GetFullName() of obj (re-identification)
@@ -774,7 +787,7 @@ struct LedgerState {
 };
 
 struct LiftEntry {
-    ue::UObject* obj = nullptr;
+    ue::ObjRef obj;
     std::string name;
     int seq = 0;
     int floor = 0;
@@ -807,7 +820,7 @@ struct ChestEvent {
 };
 
 struct ChestEntry {
-    ue::UObject* obj = nullptr;
+    ue::ObjRef obj;
     double born = 0.0;
     bool hasUsed = false;
     int used = 0;
@@ -967,7 +980,7 @@ struct DeathState {
 
     // --- identity of what we are watching ---
     ue::UObject* pawn = nullptr;      // the player pawn the state belongs to
-    ue::UObject* healthComp = nullptr; // its USpartaHealthComponent
+    ue::ObjRef healthComp; // its USpartaHealthComponent
     ue::UObject* pc = nullptr;        // the player controller
 
     // --- my own liveness ---
@@ -1075,8 +1088,8 @@ bool OnCommand(const std::string& cmd, const std::string& rest);
 // One boss component seen by the local scan.  `comp` is UBPC_BossAI_C; `actor` is
 // its owner character (GetOwner), which is what the enemy health mirror keys on.
 struct BossEntry {
-    ue::UObject* comp = nullptr;
-    ue::UObject* actor = nullptr;
+    ue::ObjRef comp;
+    ue::ObjRef actor;
     std::string key;       // net::Tail(actor) -- the SAME key the nhp mirror uses
     std::string cls;       // class short name of the owner ("BP_DwarfBoss_C")
     int phase = 1;         // 1 / 2 / 3, derived from the two bTriggered*Phase flags
@@ -1130,6 +1143,7 @@ struct BossState {
 };
 
 namespace boss {
+void PeerRestarted();   // the partner process relaunched: forget its event counters
 
 // 15 Hz (from net::Publish): rescans when a hook fired or a second elapsed, turns
 // a flag change into an event, and drains the event list into `,"bsp":[...]`.
@@ -1188,6 +1202,7 @@ void CheckPhaseAfterDamage(ue::UObject* actor);
 // ===========================================================================
 // [R7-DIALOG] begin
 namespace dialog {
+void PeerRestarted();   // the partner process relaunched: forget its event counters
 
 // One side's "the player is busy" state as it travelled over the wire.
 struct LockState {
@@ -1294,7 +1309,7 @@ struct DropEvent {
 // A death that OUR side caused by copying the peer's enemy: if the game's drop
 // code runs for one of these, it must be vetoed (the peer rolled that loot).
 struct DropVeto {
-    ue::UObject* actor = nullptr;
+    ue::ObjRef actor;
     std::string tail;
     double until = 0.0;             // net::Now() + kDropVetoSeconds
     int fired = 0;                  // how many drop attempts were vetoed
@@ -1305,7 +1320,7 @@ struct DropVeto {
 // The roll happens kDropFallbackSeconds after the death so the game's own ability
 // (which may fire late, after a long death animation) wins whenever it runs.
 struct PendingRoll {
-    ue::UObject* actor = nullptr;
+    ue::ObjRef actor;
     std::string tail;               // the cross-client key
     double at = 0.0;                // net::Now() when the fallback may roll
     int gold = 0;                   // captured CharacterDeathData
@@ -1352,7 +1367,7 @@ struct DropsState {
     // moment and say whether the damage landed and the enemy died.
     bool pendingHit = false;
     std::string pendingTail;
-    ue::UObject* pendingActor = nullptr;
+    ue::ObjRef pendingActor;
     double pendingHp0 = 0.0;
     double pendingAt = 0.0;
     // [R7b] an OWNER death whose loot roll has not been read yet: if the game's
@@ -1376,6 +1391,7 @@ struct DropsState {
 };
 
 namespace drops {
+void PeerRestarted();   // the partner process relaunched: forget its event counters
 
 // 2 Hz: hook install retry, retransmit expiry, the probe's wallet sampler.
 void Tick2();
@@ -1654,6 +1670,11 @@ bool ReadLine(const std::string& name, std::string* out);   // first line, no '\
 // parts/maxBytes/expected are the counters the WIRE verdict reads.
 bool ReadPeerPacket(const std::string& name, std::string* out, int* parts,
                     std::size_t* maxBytes, int* expected);
+// The partner's newest line WITHOUT consuming anything, for the keep-alives: the
+// peer file, or the newest queued Steam/LAN datagram (left queued, so its one-shot
+// events still reach ApplyPeer).  `cursor` is the caller's own; false when there is
+// nothing new for that caller, or the partner says it is not ready.
+bool PeekPeerLine(std::string* out, unsigned* cursor);
 // `wiretest`: the split/merge round trip, with no second client (result_wire.txt)
 void WireSelfTest();
 // Whole file as bytes; false when it cannot be opened.  Added for the store-A
@@ -1818,6 +1839,7 @@ void LookDel();
 // ===========================================================================
 
 namespace combat {
+void PeerRestarted();   // the partner process relaunched: forget its event counters
 
 void Tick2();    // fillHealthCache, sampleCombat, enemyTick (spawners, AI, damage, perf)
 void Tick15();   // [R6-SPAWN] fast claim watch: a replayed enemy lives ~1 s
@@ -1927,6 +1949,7 @@ void Cmd(const std::string& rest);
 // [R8-APPEAR] end
 
 namespace world {
+void PeerRestarted();   // the partner process relaunched: forget its event counters
 
 void Tick2();                                  // ws scan/apply/payload/judge + lift + chest
 void Reset();
@@ -2052,6 +2075,7 @@ bool StoreBWriteInt(const std::string& owner, const std::string& valueName, int 
 // BRK_OFF is BREAK_OFF.txt (Toggles::breakEnabled): inert module when present.
 // ===========================================================================
 namespace brk {
+void PeerRestarted();   // the partner process relaunched: forget its event counters
 
 void Tick2();                                // 1 Hz scan + 2 Hz apply + payload
 void Reset();                                // a new world: drop the actor pointers
@@ -2088,6 +2112,7 @@ void BreakCall(const std::string& arg);      // brkcall <Fn> [nearest|<key>] -- 
 // ===========================================================================
 // [R8-WALL] begin
 namespace wall {
+void PeerRestarted();   // the partner process relaunched: forget its event counters
 
 void Tick2();                                // 2 Hz: notice a traversal, publish it
 void Tick30(double dt);                      // 30 Hz: follow the gap (the puppet side)
@@ -2225,6 +2250,7 @@ void CmdHook(const std::string& rest);      // farhook [off|<rva>]: install/repo
 //            Beacons/Cutscenes/Scaling, Projectiles/Grabs/VFX, Boss/Dungeon/Puzzles/Abilities)
 // ===========================================================================
 namespace hithook {
+void PeerRestarted();   // the partner process relaunched: forget its event counters
 void Tick2();
 void Reset();
 void Serialize(std::string* out);
@@ -2264,7 +2290,10 @@ bool StartSession(bool isHost, std::string* err);
 void StopSession();
 bool IsActive();
 void SendPacket(const std::string& text);
-bool PopPeerPacket(std::string* out);
+bool PopPeerPacket(std::string* out);   // oldest received datagram first
+// newest, left queued; false if nothing arrived since this cursor last looked
+bool PeekNewestPacket(std::string* out, unsigned* cursor);
+void FlushRx();                         // world change: drop what is still queued
 int State();
 int Role();
 std::string StatusText();
@@ -2284,6 +2313,7 @@ bool IsOpen();
 } // namespace menu
 
 namespace beacon_scale {
+void PeerRestarted();   // the partner process relaunched: forget its event counters
 void Tick2();
 void Reset();
 void Serialize(std::string* out);
@@ -2292,6 +2322,7 @@ std::string Status();
 } // namespace beacon_scale
 
 namespace fx_grabs {
+void PeerRestarted();   // the partner process relaunched: forget its event counters
 void Tick15();
 void Tick2();
 void Reset();
@@ -2315,6 +2346,7 @@ bool PeerScytheStance();
 } // namespace fx_grabs
 
 namespace partb {
+void PeerRestarted();   // the partner process relaunched: forget its event counters
 void Tick2();
 void Reset();
 void Serialize(std::string* out);
