@@ -329,8 +329,24 @@ std::atomic<bool>    g_steamWeStarted{false};
 // Lock-guarded packet queues exchanged with coop_net.cpp
 std::mutex              g_ioMu;
 std::deque<std::string> g_txQueue;
-std::string             g_rxLatest;
-bool                    g_rxHasNew = false;
+// Every received datagram, oldest first.  Keeping only the newest one lost the
+// one-shot events in the others whenever the game thread stalled longer than the
+// sender repeats them.  Bounded: about 3 s at 15 Hz, oldest dropped.
+std::deque<std::string> g_rxQueue;
+constexpr size_t        kRxQueueMax = 48;
+unsigned                g_rxPushed = 0;   // datagrams ever queued (under g_ioMu)
+
+void PushRx(const char* data, size_t size) {
+    std::lock_guard<std::mutex> lk(g_ioMu);
+    if (g_rxQueue.size() >= kRxQueueMax) g_rxQueue.pop_front();
+    g_rxQueue.emplace_back(data, size);
+    ++g_rxPushed;
+}
+
+void ClearRx() {
+    std::lock_guard<std::mutex> lk(g_ioMu);
+    g_rxQueue.clear();
+}
 
 std::string WideToUtf8(const std::wstring& ws) {
     if (ws.empty()) return "";
@@ -767,6 +783,7 @@ void RunSteamThread(Config cfg, bool isHost) {
                     if (ch == kChCtrl && m->size == 3 && std::memcmp(m->data, "BYE", 3) == 0) {
                         if (from == peerId) {
                             peerId = 0;
+                            ClearRx();
                             SetStatus(kStateWaiting, "Partner left session");
                         }
                     } else {
@@ -775,11 +792,14 @@ void RunSteamThread(Config cfg, bool isHost) {
                             const char* fn = api.friendName(api.friends, peerId);
                             SetStatus(kStateConnected, std::string("Steam P2P linked: ") + (fn ? fn : "Partner"), fn ? fn : "Partner");
                         }
+                        // [AUDIT-STEAM] the lobby holds up to kLobbyMax members: only the
+                        // linked partner's datagrams may feed the single peer slot (a
+                        // third member's packets used to interleave with the partner's
+                        // and keep a dead link "alive").
+                        if (from != peerId) { api.releaseMsg(m); continue; }
                         lastRx = GetTickCount();
                         if (ch == kChData && m->size > 0) {
-                            std::lock_guard<std::mutex> lk(g_ioMu);
-                            g_rxLatest.assign(reinterpret_cast<const char*>(m->data), (size_t)m->size);
-                            g_rxHasNew = true;
+                            PushRx(reinterpret_cast<const char*>(m->data), (size_t)m->size);
                         }
                     }
                 }
@@ -789,6 +809,7 @@ void RunSteamThread(Config cfg, bool isHost) {
 
         if (peerId && (GetTickCount() - lastRx) > (DWORD)(kSilenceLimitSecs * 1000.0)) {
             peerId = 0;
+            ClearRx();
             SetStatus(kStateWaiting, "Partner timed out -- waiting...");
         }
         Sleep(4);
@@ -848,6 +869,11 @@ void RunLanThread(Config cfg, bool isHost) {
     char buf[65536];
     DWORD lastBeat = GetTickCount();
     DWORD lastRx = GetTickCount();
+    // Guest only: the address the host's replies come from (it can differ from the
+    // typed one on a machine with several interfaces, so the first reply from the
+    // host's port is the one that counts).
+    bool rxLocked = false;
+    unsigned long rxIp = 0;
 
     while (!g_stop.load(std::memory_order_relaxed)) {
         if (hasPeer) {
@@ -870,26 +896,43 @@ void RunLanThread(Config cfg, bool isHost) {
             int flen = sizeof(from);
             int got = ws.recvfromFn(s, buf, sizeof(buf), 0, reinterpret_cast<sockaddr*>(&from), &flen);
             if (got <= 0) break;
-            if (!hasPeer) {
-                peerAddr = from;
-                hasPeer = true;
+            const bool isBye = (got == 3 && std::memcmp(buf, "BYE", 3) == 0);
+            // [AUDIT-LAN] one partner per session: anything from anyone else on the
+            // network is dropped (it used to overwrite the partner's state).  A
+            // partner that relaunches on a new port is adopted once the old one
+            // times out.
+            if (isHost) {
+                if (hasPeer) {
+                    if (from.sin_addr.s_addr != peerAddr.sin_addr.s_addr || from.sin_port != peerAddr.sin_port) continue;
+                } else {
+                    if (isBye) continue;
+                    peerAddr = from;
+                    hasPeer = true;
+                }
+            } else {
+                if (from.sin_port != peerAddr.sin_port) continue;
+                if (rxLocked && from.sin_addr.s_addr != rxIp) continue;
+                rxLocked = true;
+                rxIp = from.sin_addr.s_addr;
             }
             lastRx = GetTickCount();
             if (g_state.load() != kStateConnected) {
                 SetStatus(kStateConnected, "LAN Connected", isHost ? "LAN Guest" : "LAN Host");
             }
-            if (got == 3 && std::memcmp(buf, "BYE", 3) == 0) {
+            if (isBye) {
                 if (isHost) hasPeer = false;
+                else rxLocked = false;
+                ClearRx();
                 SetStatus(kStateWaiting, "Partner disconnected");
             } else if (!(got == 2 && std::memcmp(buf, "KA", 2) == 0)) {
-                std::lock_guard<std::mutex> lk(g_ioMu);
-                g_rxLatest.assign(buf, (size_t)got);
-                g_rxHasNew = true;
+                PushRx(buf, (size_t)got);
             }
         }
         if (hasPeer && g_state.load() == kStateConnected && (GetTickCount() - lastRx) > (DWORD)(kSilenceLimitSecs * 1000.0)) {
             SetStatus(kStateWaiting, "LAN partner timed out...");
             if (isHost) hasPeer = false;
+            else rxLocked = false;
+            ClearRx();
         }
         Sleep(4);
     }
@@ -1040,8 +1083,7 @@ void StopSession() {
     {
         std::lock_guard<std::mutex> lk(g_ioMu);
         g_txQueue.clear();
-        g_rxLatest.clear();
-        g_rxHasNew = false;
+        g_rxQueue.clear();
     }
     SetStatus(kStateIdle, "OFFLINE (SOLO)");
 }
@@ -1061,11 +1103,22 @@ void SendPacket(const std::string& text) {
 bool PopPeerPacket(std::string* out) {
     if (!IsActive() || !out) return false;
     std::lock_guard<std::mutex> lk(g_ioMu);
-    if (!g_rxHasNew) return false;
-    *out = g_rxLatest;
-    g_rxHasNew = false;
+    if (g_rxQueue.empty()) return false;
+    *out = std::move(g_rxQueue.front());
+    g_rxQueue.pop_front();
     return true;
 }
+
+bool PeekNewestPacket(std::string* out, unsigned* cursor) {
+    if (!IsActive() || !out || !cursor) return false;
+    std::lock_guard<std::mutex> lk(g_ioMu);
+    if (g_rxQueue.empty() || g_rxPushed == *cursor) return false;
+    *cursor = g_rxPushed;
+    *out = g_rxQueue.back();
+    return true;
+}
+
+void FlushRx() { ClearRx(); }
 
 int State() { return g_state.load(std::memory_order_acquire); }
 int Role()  { return g_role.load(std::memory_order_acquire); }

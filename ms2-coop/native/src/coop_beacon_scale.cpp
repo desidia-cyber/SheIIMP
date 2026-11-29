@@ -321,6 +321,11 @@ void Tick2() {
     TickDifficultyScaling();
 }
 
+void PeerRestarted() {
+    g_lastPeerBcSeq = 0;
+    g_lastPeerCinSeq = 0;
+}
+
 void Reset() {
     g_bcTail.clear();
     g_bcState = 0;

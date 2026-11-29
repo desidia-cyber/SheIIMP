@@ -696,6 +696,14 @@ void Tick2() {
     SampleLocalAbilities();
 }
 
+void PeerRestarted() {
+    g_lastPeerBsaSeq = 0;
+    g_lastPeerNmSeq = 0;
+    g_lastRxPzlSeq = 0;
+    g_lastPeerAblSeq = 0;
+    g_lastPeerNgpSeq = 0;
+}
+
 void Reset() {
     g_bsaBossTail.clear();
     g_bsaQuirk = 0;

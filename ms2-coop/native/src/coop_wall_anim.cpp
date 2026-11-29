@@ -488,8 +488,14 @@ std::string Status() {
                     PeerTraversal() ? "in" : "-", g_puppetPoses, g_puppetHolds);
 }
 
+void PeerRestarted() { g_peer.seq = -1; }
+
 void Reset() {
+    // the traversal seq survives a world change: the peer keeps its own high-water
+    // mark across our reloads, so restarting at 0 would get us ignored
+    const int seq = g_own.seq;
     g_own = Own();
+    g_own.seq = seq;
     g_peer = Peer();
 }
 

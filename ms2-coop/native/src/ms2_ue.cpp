@@ -290,7 +290,21 @@ bool RunTickFn(std::function<void(float)>* f, float dt) {
     }
 }
 
+// POD-only: owns the __try.
+UObject* CallGetWorldSlot(UObject* o) {
+    __try {
+        void** vtable = *reinterpret_cast<void***>(o);
+        return reinterpret_cast<UObject* (*)(UObject*)>(vtable[0x180 / sizeof(void*)])(o);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
 }  // namespace
+
+UObject* VirtualGetWorld(UObject* o) {
+    return PlausiblePtr(o) ? CallGetWorldSlot(o) : nullptr;
+}
 
 bool ReadMem(const void* src, void* dst, size_t n) { return SafeRead(src, dst, n); }
 bool WriteMem(void* dst, const void* src, size_t n) { return SafeWrite(dst, src, n); }
@@ -2561,7 +2575,11 @@ FProperty* FindProperty(UClass* c, const char* name) {
 namespace {
 
 std::mutex g_propCacheLock;
-std::unordered_map<std::string, int32_t> g_propOffsetCache;
+struct PropCached {
+    int32_t off;
+    int32_t size;
+};
+std::unordered_map<std::string, PropCached> g_propOffsetCache;
 
 std::string PropKey(UObject* st, const char* name) {
     char key[32];
@@ -2582,54 +2600,112 @@ std::string PropKey(UObject* st, const char* name) {
 struct PropFastRow {
     uintptr_t st = 0;
     uintptr_t name = 0;
+    uint64_t nameHash = 0;   // content of |name|: a c_str() buffer can be re-used
     int32_t off = 0;
+    int32_t size = 0;
 };
 constexpr int kPropFastRows = 1024;
 thread_local PropFastRow tl_propFast[kPropFastRows];
 
 }  // namespace
 
-int32_t PropOffsetStruct(UStruct* st, const char* name) {
-    UObject* s = (UObject*)st;
-    if (!PlausiblePtr(s) || !name) return -1;
+namespace {
 
-    {
-        const uintptr_t key = (uintptr_t)s ^ ((uintptr_t)name >> 3);
-        PropFastRow& row = tl_propFast[(key >> 4) & (kPropFastRows - 1)];
-        if (row.st == (uintptr_t)s && row.name == (uintptr_t)name) return row.off;
+void PropSlotStruct(UStruct* st, const char* name, int32_t& off, int32_t& size) {
+    off = -1;
+    size = 0;
+    UObject* s = (UObject*)st;
+    if (!PlausiblePtr(s) || !name) return;
+
+    uint64_t hash = 1469598103934665603ull;
+    for (const char* p = name; *p; ++p) { hash ^= (uint8_t)*p; hash *= 1099511628211ull; }
+    const uintptr_t fkey = (uintptr_t)s ^ ((uintptr_t)name >> 3);
+    PropFastRow& row = tl_propFast[(fkey >> 4) & (kPropFastRows - 1)];
+    if (row.st == (uintptr_t)s && row.name == (uintptr_t)name && row.nameHash == hash) {
+        off = row.off;
+        size = row.size;
+        return;
     }
 
     const std::string key = PropKey(s, name);
+    bool cached = false;
     {
         std::lock_guard<std::mutex> lock(g_propCacheLock);
         auto it = g_propOffsetCache.find(key);
         if (it != g_propOffsetCache.end()) {
-            const uintptr_t fkey = (uintptr_t)s ^ ((uintptr_t)name >> 3);
-            PropFastRow& row = tl_propFast[(fkey >> 4) & (kPropFastRows - 1)];
-            row.st = (uintptr_t)s;
-            row.name = (uintptr_t)name;
-            row.off = it->second;
-            return it->second;
+            off = it->second.off;
+            size = it->second.size;
+            cached = true;
         }
     }
-
-    int32_t result = -1;
-    if (FProperty* p = FindProperty(st, name)) {
-        int32_t off = -1;
-        if (Read((uint8_t*)p + kOffPropOffset, off)) result = off;
-    }
-    {
+    if (!cached) {
+        if (FProperty* p = FindProperty(st, name)) {
+            int32_t o = -1;
+            if (Read((uint8_t*)p + kOffPropOffset, o)) off = o;
+            int32_t sz = 0;
+            if (Read((uint8_t*)p + kOffPropElementSize, sz) && sz > 0 && sz < (1 << 20)) size = sz;
+        }
         std::lock_guard<std::mutex> lock(g_propCacheLock);
-        g_propOffsetCache[key] = result;
+        g_propOffsetCache[key] = PropCached{off, size};
     }
+    row.st = (uintptr_t)s;
+    row.name = (uintptr_t)name;
+    row.nameHash = hash;
+    row.off = off;
+    row.size = size;
+}
+
+}  // namespace
+
+int32_t PropOffsetStruct(UStruct* st, const char* name) {
+    int32_t off = -1, size = 0;
+    PropSlotStruct(st, name, off, size);
+    return off;
+}
+
+bool PropSlot(UObject* o, const char* name, int32_t& off, int32_t& size) {
+    off = -1;
+    size = 0;
+    UClass* c = ClassOf(o);
+    if (!PlausiblePtr(c)) return false;
+    PropSlotStruct((UStruct*)c, name, off, size);
+    return off >= 0;
+}
+
+void NoteSizeMismatch(UObject* o, const char* prop, int32_t want, int32_t have) {
+    static std::mutex mu;
+    static std::vector<std::string> seen;
+    const std::string what = GetClassName(o) + "." + (prop ? prop : "?");
     {
-        const uintptr_t fkey = (uintptr_t)s ^ ((uintptr_t)name >> 3);
-        PropFastRow& row = tl_propFast[(fkey >> 4) & (kPropFastRows - 1)];
-        row.st = (uintptr_t)s;
-        row.name = (uintptr_t)name;
-        row.off = result;
+        std::lock_guard<std::mutex> lock(mu);
+        if (seen.size() >= 64) return;
+        for (const std::string& w : seen) {
+            if (w == what) return;
+        }
+        seen.push_back(what);
     }
-    return result;
+    ms2::Log(("ue: size mismatch " + what + " property=" + std::to_string(have) + " accessed=" +
+              std::to_string(want)).c_str());
+}
+
+void ObjRef::Assign(UObject* o) {
+    p_ = nullptr;
+    index_ = -1;
+    name_ = 0;
+    if (!PlausiblePtr(o)) return;
+    p_ = o;
+    if (!Read((uint8_t*)o + kOffInternalIndex, index_)) index_ = -1;
+    if (!Read((uint8_t*)o + kOffName, name_)) name_ = 0;
+}
+
+ObjRef::operator UObject*() const {
+    if (!p_ || index_ < 0) return p_;
+    int32_t index = -1;
+    uint64_t name = 0;
+    // unreadable: hand it back and let IsValid refuse it as it always has
+    if (!Read((uint8_t*)p_ + kOffInternalIndex, index)) return p_;
+    if (!Read((uint8_t*)p_ + kOffName, name)) return p_;
+    return (index == index_ && name == name_) ? p_ : nullptr;
 }
 
 int32_t PropOffset(UObject* o, const char* name) {
@@ -2703,8 +2779,14 @@ bool SetBool(UObject* o, const char* prop, bool v) {
     uint8_t* at = (uint8_t*)o + off + (int32_t)byteOffset;
     uint8_t byte = 0;
     if (!Read(at, byte)) return false;
-    const uint8_t mask = fieldMask ? fieldMask : (byteMask ? byteMask : 0xFF);
-    byte = v ? (uint8_t)(byte | mask) : (uint8_t)(byte & ~mask);
+    // [AUDIT-BOOL] FBoolProperty::SetPropertyValue: clear FieldMask, then set ByteMask.
+    // For a full-byte bool FieldMask is 0xFF and ByteMask 0x01, so "true" is written as
+    // 1 -- OR-ing FieldMask used to store 0xFF, which is not a valid C++ bool and fails
+    // every `b == true` comparison in native code.
+    const uint8_t clear = fieldMask ? fieldMask : (byteMask ? byteMask : 0xFF);
+    const uint8_t set = byteMask ? byteMask : (fieldMask ? fieldMask : 0x01);
+    byte = (uint8_t)(byte & ~clear);
+    if (v) byte = (uint8_t)(byte | set);
     return WriteMem(at, &byte, 1);
 }
 
@@ -2755,9 +2837,20 @@ UFunction* FindFunctionLocal(UObject* st, const char* name) {
 struct FnFastRow {
     uintptr_t  cls = 0;
     uintptr_t  name = 0;
+    uint64     nameHash = 0;   // [AUDIT-FNCACHE] content of |name|, see FnNameHash
     UFunction* fn = nullptr;
     uint32     epoch = 0;
 };
+
+// [AUDIT-FNCACHE] The row is keyed on the name POINTER, which is exact for string
+// literals but not for a std::string's c_str() (lab verbs: spawncall, probe calls):
+// a later, different name in the same heap buffer would get the earlier function and
+// be called with the wrong parameter block.  The content hash closes that hole.
+inline uint64 FnNameHash(const char* s) {
+    uint64 h = 1469598103934665603ull;
+    for (; *s; ++s) { h ^= (uint8_t)*s; h *= 1099511628211ull; }
+    return h;
+}
 constexpr int kFnFastRows = 1024;
 thread_local FnFastRow tl_fnFast[kFnFastRows];
 
@@ -2772,10 +2865,12 @@ UFunction* FindFunction(UObject* o, const char* name) {
     // every caller in this module; the epoch drops the table on a world change,
     // where a class object can be freed and its address re-used.
     const uint32 epoch = g_lookupEpoch.load(std::memory_order_relaxed);
+    const uint64 nameHash = FnNameHash(name);
     {
         const uintptr_t k = ((uintptr_t)c >> 4) ^ ((uintptr_t)name >> 3);
         FnFastRow& row = tl_fnFast[k & (kFnFastRows - 1)];
-        if (row.cls == (uintptr_t)c && row.name == (uintptr_t)name && row.epoch == epoch)
+        if (row.cls == (uintptr_t)c && row.name == (uintptr_t)name && row.nameHash == nameHash &&
+            row.epoch == epoch)
             return row.fn;
     }
 
@@ -2789,6 +2884,7 @@ UFunction* FindFunction(UObject* o, const char* name) {
         FnFastRow& row = tl_fnFast[k & (kFnFastRows - 1)];
         row.cls = (uintptr_t)ClassOf(o);
         row.name = (uintptr_t)name;
+        row.nameHash = nameHash;
         row.fn = found;
         row.epoch = epoch;
     }
@@ -3104,23 +3200,73 @@ int32_t Params::offset_of(const char* name) const {
 // ---------------------------------------------------------------------------
 namespace {
 
+// [AUDIT-HOOKS] The detour matches a hook on the UFunction's FName alone, so two
+// specs with the same leaf name ("GA_Action_ActiveBlock_Press_C.SpartaAbilityCommitted"
+// and "..._Release_C.SpartaAbilityCommitted") share ONE slot.  Each slot used to hold a
+// single pre/post/skip callback and a second registration silently REPLACED the first.
+// A slot now holds up to kHookCbMax callbacks per kind; registering the same callback
+// twice is a no-op.  Callbacks still have to check the receiver's class themselves.
+constexpr int kHookCbMax = 6;
+
 struct HookSlot {
     FName    fnName{};
-    HookFn   pre = nullptr;
-    HookFn   post = nullptr;
+    HookFn   pre[kHookCbMax] = {};
+    HookFn   post[kHookCbMax] = {};
     // [R5-DEATH] begin
     // A pre-hook that can VETO the original call.  The engine layer had no "skip"
     // before this: the death reload is the first thing the mod needs to be able
     // to block, and skipping the original UFunction from a ProcessEvent pre-hook
     // is the only way to do it that does not touch engine code (see HookPreSkip).
-    HookSkipFn preSkip = nullptr;
+    HookSkipFn preSkip[kHookCbMax] = {};
     // [R5-DEATH] end
     char     name[192] = {0};
 };
 
+// [AUDIT-HOOKS] The table is READ without a lock by every ProcessEvent (any thread)
+// while modules register hooks lazily from the game thread (and death::Start used to
+// from the worker thread).  A push_back that reallocates would free the storage under
+// a reader.  So the storage is reserved once and never grows past it: readers bound
+// their loop by g_hookCount (published with release after the slot is complete) and
+// index g_hooks.data(), which never moves.
+constexpr size_t kHookSlotMax = 512;
+
 std::mutex            g_hookLock;
 std::vector<HookSlot> g_hooks;
 std::atomic<int>      g_hookCount{0};
+
+// Under g_hookLock.  Adds |f| to |arr| unless it is already there; false when full.
+template <class Fn>
+bool AddCb(Fn (&arr)[kHookCbMax], Fn f, bool* already) {
+    *already = false;
+    for (int k = 0; k < kHookCbMax; ++k) {
+        if (arr[k] == f) { *already = true; return true; }
+    }
+    for (int k = 0; k < kHookCbMax; ++k) {
+        if (!arr[k]) { arr[k] = f; return true; }
+    }
+    return false;
+}
+
+// Under g_hookLock.  The slot for |name|, created if needed; nullptr when the table
+// is full.
+HookSlot* SlotForLocked(const FName& name, const char* label, bool* created) {
+    *created = false;
+    if (g_hooks.capacity() < kHookSlotMax) g_hooks.reserve(kHookSlotMax);   // once, before any count > 0
+    const int count = g_hookCount.load(std::memory_order_relaxed);
+    for (int i = 0; i < count; ++i) {
+        if (g_hooks[i].fnName == name) return &g_hooks[i];
+    }
+    if (g_hooks.size() >= kHookSlotMax) {
+        ms2::Logf("hook: table full (%u slots) -- '%s' NOT hooked", (unsigned)kHookSlotMax, label);
+        return nullptr;
+    }
+    HookSlot slot;
+    slot.fnName = name;
+    strncpy_s(slot.name, sizeof(slot.name), label, _TRUNCATE);
+    g_hooks.push_back(slot);
+    *created = true;
+    return &g_hooks.back();
+}
 
 std::mutex                          g_queueLock;
 std::vector<std::function<void()>>  g_queue;
@@ -3284,21 +3430,34 @@ void ProbeDrain() {
 // Returns true when a pre-hook asked for the ORIGINAL call to be SKIPPED (pre
 // only; the post pass always returns false).
 bool RunHooksOn(UObject* self, UFunction* fn, void* parms, bool pre) {
-    if (g_hookCount.load(std::memory_order_acquire) == 0) return false;
+    const int count = g_hookCount.load(std::memory_order_acquire);
+    if (count == 0) return false;
+    // [AUDIT-HOOKS] Every callback in this module touches game-thread-only state
+    // (module vectors, UObjects).  ProcessEvent also runs on the async loading
+    // thread; never run a hook there.  Until the game thread is known (the first
+    // frames) the old behaviour stands.
+    const uint32 gt = g_gameThreadId.load(std::memory_order_relaxed);
+    if (gt != 0 && GetCurrentThreadId() != gt) return false;
     const FName n = NameOf((UObject*)fn);
     bool skip = false;
-    for (size_t i = 0; i < g_hooks.size(); ++i) {
-        HookSlot& h = g_hooks[i];
+    const HookSlot* slots = g_hooks.data();   // reserved once, never reallocated
+    for (int i = 0; i < count; ++i) {
+        const HookSlot& h = slots[i];
         if (!(h.fnName == n)) continue;
         // [R5-DEATH] begin
-        if (pre && h.preSkip) {
-            if (RunHookSkipFn(h.preSkip, self, fn, parms)) skip = true;
+        if (pre) {
+            for (int k = 0; k < kHookCbMax; ++k) {
+                HookSkipFn s = h.preSkip[k];
+                if (s && RunHookSkipFn(s, self, fn, parms)) skip = true;
+            }
         }
         // [R5-DEATH] end
-        HookFn f = pre ? h.pre : h.post;
-        if (!f) continue;
-        if (!RunHookFn(f, self, fn, parms))
-            ms2::Log("hook faulted -- suppressed (check the hook's own code)");
+        for (int k = 0; k < kHookCbMax; ++k) {
+            HookFn f = pre ? h.pre[k] : h.post[k];
+            if (!f) continue;
+            if (!RunHookFn(f, self, fn, parms))
+                ms2::Log("hook faulted -- suppressed (check the hook's own code)");
+        }
     }
     return skip;
 }
@@ -3462,6 +3621,12 @@ UFunction* ResolveHookTarget(const char* spec) {
         }
     }
 
+    // [AUDIT-STALL] A spec with a dot (or a path) never equals an object NAME, so the
+    // scan below could only fail -- after ~30 ms per call.  A class that is not loaded
+    // yet is retried by its caller at 2 Hz, which stalled the game thread ~110 ms each
+    // time for as long as four such hooks were pending.
+    if (dot != std::string::npos) return nullptr;
+
     // 3. Bare function name -- unique in practice for the ones a mod hooks, and
     //    ambiguity is reported rather than silently picking one.
     UFunction* found = nullptr;
@@ -3483,28 +3648,33 @@ bool RegisterHook(const char* spec, HookFn f, bool pre) {
     if (!f || !spec || !*spec) return false;
     UFunction* fn = ResolveHookTarget(spec);
     if (!fn) {
-        ms2::Logf("hook: could not resolve '%s' -- it will NOT fire", spec);
+        static std::mutex saidLock;
+        static std::vector<std::string> said;   // once per spec: callers retry
+        bool first = false;
+        {
+            std::lock_guard<std::mutex> lock(saidLock);
+            first = std::find(said.begin(), said.end(), spec) == said.end();
+            if (first) said.push_back(spec);
+        }
+        if (first) ms2::Logf("hook: could not resolve '%s' yet -- it does not fire until it does", spec);
         return false;
     }
     const FName name = NameOf((UObject*)fn);
 
     std::lock_guard<std::mutex> lock(g_hookLock);
-    for (auto& h : g_hooks) {
-        if (h.fnName == name) {
-            if (pre) h.pre = f; else h.post = f;
-            g_hookCount.store((int)g_hooks.size(), std::memory_order_release);
-            ms2::Logf("hook: %s hook replaced on %s", pre ? "pre" : "post", spec);
-            return true;
-        }
+    bool created = false;
+    HookSlot* h = SlotForLocked(name, spec, &created);
+    if (!h) return false;
+    bool already = false;
+    if (!AddCb(pre ? h->pre : h->post, f, &already)) {
+        ms2::Logf("hook: %s callbacks full on %s -- NOT hooked", pre ? "pre" : "post", spec);
+        return false;
     }
-    HookSlot slot;
-    slot.fnName = name;
-    if (pre) slot.pre = f; else slot.post = f;
-    strncpy_s(slot.name, sizeof(slot.name), spec, _TRUNCATE);
-    g_hooks.push_back(slot);
-    g_hookCount.store((int)g_hooks.size(), std::memory_order_release);
-    ms2::Logf("hook: %s hook on %s (FName %u:%u)", pre ? "pre" : "post", spec,
-              name.ComparisonIndex, name.Number);
+    if (created) g_hookCount.store((int)g_hooks.size(), std::memory_order_release);
+    if (!already)
+        ms2::Logf("hook: %s hook %s %s (FName %u:%u)", pre ? "pre" : "post",
+                  created ? "on" : "added to the shared slot of", spec,
+                  name.ComparisonIndex, name.Number);
     return true;
 }
 
@@ -3518,28 +3688,26 @@ namespace {
 
 // The one place a skip hook is put into the table: by the UFunction's FName, which is
 // what the detour compares against.
+bool RegisterSkipByName(const FName& name, HookSkipFn f, const char* label) {
+    std::lock_guard<std::mutex> lock(g_hookLock);
+    bool created = false;
+    HookSlot* h = SlotForLocked(name, label, &created);
+    if (!h) return false;
+    bool already = false;
+    if (!AddCb(h->preSkip, f, &already)) {
+        ms2::Logf("hook: skip callbacks full on %s -- NOT hooked", label);
+        return false;
+    }
+    if (created) g_hookCount.store((int)g_hooks.size(), std::memory_order_release);
+    if (!already)
+        ms2::Logf("hook: skip hook %s %s (FName %u:%u)", created ? "on" : "added to the shared slot of",
+                  label, name.ComparisonIndex, name.Number);
+    return true;
+}
+
 bool RegisterSkipHook(UFunction* fn, HookSkipFn f, const char* label) {
     if (!fn || !f) return false;
-    const FName name = NameOf((UObject*)fn);
-
-    std::lock_guard<std::mutex> lock(g_hookLock);
-    for (auto& h : g_hooks) {
-        if (h.fnName == name) {
-            if (h.preSkip == f) return true;             // already registered
-            h.preSkip = f;
-            g_hookCount.store((int)g_hooks.size(), std::memory_order_release);
-            ms2::Logf("hook: skip hook replaced on %s", label);
-            return true;
-        }
-    }
-    HookSlot slot;
-    slot.fnName = name;
-    slot.preSkip = f;
-    strncpy_s(slot.name, sizeof(slot.name), label, _TRUNCATE);
-    g_hooks.push_back(slot);
-    g_hookCount.store((int)g_hooks.size(), std::memory_order_release);
-    ms2::Logf("hook: skip hook on %s (FName %u:%u)", label, name.ComparisonIndex, name.Number);
-    return true;
+    return RegisterSkipByName(NameOf((UObject*)fn), f, label);
 }
 
 }  // namespace
@@ -3554,24 +3722,7 @@ bool HookPreSkipName(const char* functionName, HookSkipFn f) {
     if (!f || !functionName || !*functionName) return false;
     const FName name = MakeName(functionName);
     if (name.ComparisonIndex == 0) return false;
-    std::lock_guard<std::mutex> lock(g_hookLock);
-    for (auto& h : g_hooks) {
-        if (h.fnName == name) {
-            if (h.preSkip == f) return true;
-            h.preSkip = f;
-            g_hookCount.store((int)g_hooks.size(), std::memory_order_release);
-            ms2::Logf("hook: skip hook replaced on name %s", functionName);
-            return true;
-        }
-    }
-    HookSlot slot;
-    slot.fnName = name;
-    slot.preSkip = f;
-    strncpy_s(slot.name, sizeof(slot.name), functionName, _TRUNCATE);
-    g_hooks.push_back(slot);
-    g_hookCount.store((int)g_hooks.size(), std::memory_order_release);
-    ms2::Logf("hook: skip hook on name %s (FName %u:%u)", functionName, name.ComparisonIndex, name.Number);
-    return true;
+    return RegisterSkipByName(name, f, functionName);
 }
 
 bool HookPreSkip(const char* spec, HookSkipFn f) {

@@ -833,6 +833,14 @@ void Tick2() {
     net::Step("brkBuild", Guard::None, [] { BuildPayload(); });
 }
 
+void PeerRestarted() {
+    gAppliedSeq.Clear();
+    // an attempt still in flight must not record the old process's seq on finish
+    for (std::size_t i = 0; i < gAttempts.size(); ++i) {
+        if (gAttempts[i].origin == Origin::Peer) gAttempts[i].seq = 0;
+    }
+}
+
 void Reset() {
     for (std::size_t i = 0; i < gRows.size(); ++i) {
         gRows[i].obj = nullptr;
