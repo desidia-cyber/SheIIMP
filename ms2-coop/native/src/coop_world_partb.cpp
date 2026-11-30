@@ -1,4 +1,4 @@
-// coop_world_partb.cpp -- [R10-PARTB] Part B long-tail co-op sync:
+﻿// coop_world_partb.cpp -- [R10-PARTB] Part B long-tail co-op sync:
 //   1. Boss arena entry / fog-wall partner pull & per-boss quirks (S45: HeadTree underground, etc.)
 //   2. Dungeon variant sync (S73: BP_LevelInstanceSelector_C / TombZone LoadLevel)
 //   3. Non-save-flag world puzzles & horde spawners (S28-S39, S47-S48: pressure plates, bells,
@@ -299,6 +299,151 @@ void ApplyPeerDungeonVariant(const std::string& selTail, const std::string& evPa
 // ---------------------------------------------------------------------------
 // 3. Non-save-flag puzzles & horde spawners (S28-S39, S47-S48)
 // ---------------------------------------------------------------------------
+// [R11-LIFT] lifts and drawbridges -----------------------------------------
+// Every class here implements BPI_LiftCall::TriggerMovingActor(TopLevelLever) and
+// GetLiftStateBool(Top).  FindAllOf includes subclasses, so an object can come back
+// under two names (BP_Circle_Wooden_Elevator_C is a BP_Wooden_Elevator_Platform_01_C
+// in some builds): ForEachMover visits each object once.
+// coop\LIFTSYNC_OFF.txt: no lift/drawbridge events at all (send or apply).
+const char* const kMoverClasses[] = {
+    "BP_Drawbridge_C", "BP_Wooden_Elevator_Platform_01_C", "BP_Circle_Wooden_Elevator_C",
+    "BP_Grand_Elevator_02_C", "BP_Grand_Elevator_Snow_C", "BP_FC_Elevator_C",
+};
+struct MoverSeen {
+    int restTop = -1;       // last top/bottom state seen while NOT moving
+    bool moving = false;
+    double echoUntil = 0.0; // a ride we started for the peer: do not send it back
+    int echoDest = -1;
+};
+std::unordered_map<std::string, MoverSeen> g_movers;
+std::unordered_map<std::string, double> g_bellEcho;   // [R11-BELL] tail -> replay echo window end
+int g_liftTx = 0, g_liftRx = 0, g_liftSkip = 0;
+int g_liftOff = -1;
+
+bool LiftOff() {
+    if (g_liftOff < 0) {
+        g_liftOff = net::FileExists("LIFTSYNC_OFF.txt") ? 1 : 0;
+        if (g_liftOff) net::Log("partb: LIFTSYNC_OFF.txt present -- lifts/drawbridges not synced");
+    }
+    return g_liftOff == 1;
+}
+
+template <class F>
+void ForEachMover(F&& fn) {
+    std::unordered_set<UObject*> seen;
+    for (const char* cls : kMoverClasses) {
+        for (UObject* mv : ue::FindAllOf(cls)) {
+            if (!Live(mv) || !seen.insert(mv).second) continue;
+            fn(mv);
+        }
+    }
+}
+
+// -1 when the lift cannot say
+int MoverTop(UObject* mv) {
+    UFunction* fn = ue::FindFunction(mv, "GetLiftStateBool");
+    if (!fn) return -1;
+    ue::Params p(fn);
+    if (!ue::Call(mv, fn, p.data())) return -1;
+    return p.Get<bool>("Top") ? 1 : 0;
+}
+
+void SampleMovers(const Vec3& myLoc, double now) {
+    if (LiftOff()) return;
+    ForEachMover([&](UObject* mv) {
+        // horizontal only: a grand elevator's actor sits at one end of a shaft that can
+        // be 13 000 units tall; rig run 5 also had a pawn 7 300 from the FC lift out of range
+        const Vec3 at = net::Loc(mv);
+        const double dx = at.X - myLoc.X, dy = at.Y - myLoc.Y;
+        if (dx * dx + dy * dy > 10000.0 * 10000.0) return;
+        const std::string tail = net::Tail(mv);
+        if (tail.empty()) return;
+        const bool moving = ue::GetBool(mv, "IsMoving");
+        const int top = MoverTop(mv);
+        auto ins = g_movers.emplace(tail, MoverSeen{});
+        MoverSeen& m = ins.first->second;
+        if (ins.second) {                 // first sight: learn, never send
+            m.moving = moving;
+            if (!moving) m.restTop = top;
+            net::Log("partb: lift %s %s first seen (moving=%d top=%d)", ue::GetClassName(mv).c_str(),
+                     tail.c_str(), moving ? 1 : 0, top);
+            return;
+        }
+        if (moving && !m.moving && m.restTop < 0) {
+            net::Log("partb: lift %s starts but its resting end is unknown (top=%d) -- not sent",
+                     tail.c_str(), top);
+        }
+        if (moving && !m.moving && m.restTop >= 0) {
+            const int dest = m.restTop ? 0 : 1;
+            if (now < m.echoUntil && dest == m.echoDest) {
+                net::Log("partb: lift %s ride (dest=%s) is the peer's own -- not sent back",
+                         tail.c_str(), dest ? "top" : "bottom");
+            } else {
+                g_pzlQ.push_back(PzlEvent{g_nextPzlSeq++, tail, 4, dest, now});
+                ++g_pzlTx;
+                ++g_liftTx;
+                net::Log("partb: lift %s %s starts -> %s (sent)", ue::GetClassName(mv).c_str(),
+                         tail.c_str(), dest ? "top" : "bottom");
+            }
+        }
+        m.moving = moving;
+        if (!moving && top >= 0) m.restTop = top;
+    });
+}
+
+void ApplyPeerMover(const std::string& tail, bool wantTop) {
+    if (LiftOff()) return;
+    UObject* hit = nullptr;
+    ForEachMover([&](UObject* mv) {
+        if (!hit && net::Tail(mv) == tail) hit = mv;
+    });
+    if (!hit) {
+        std::string counts;
+        for (const char* cls : kMoverClasses) {
+            counts += net::Fmt(" %s=%d%s", cls, (int)ue::FindAllOf(cls).size(),
+                               ue::FindClass(cls) ? "" : "(no class)");
+        }
+        net::Log("partb: peer lift %s -> %s: not streamed in here;%s", tail.c_str(),
+                 wantTop ? "top" : "bottom", counts.c_str());
+        return;
+    }
+    const bool moving = ue::GetBool(hit, "IsMoving");
+    const int top = MoverTop(hit);
+    if (moving || top == (wantTop ? 1 : 0)) {
+        ++g_liftSkip;
+        net::Log("partb: peer lift %s -> %s: already %s", tail.c_str(), wantTop ? "top" : "bottom",
+                 moving ? "moving" : "there");
+        return;
+    }
+    // [R11-LIFT] grand elevators ignore TriggerMovingActor (rig run 8: the host's
+    // TriggerLift ride replayed as TriggerMovingActor(0) and the guest's lift never
+    // moved).  Their own button path is TriggerLift(), a toggle -- and we only get
+    // here when the lift is resting at the other end, so a toggle reaches wantTop.
+    const std::string mcls = ue::GetClassName(hit);
+    const bool grand = mcls.rfind("BP_Grand_Elevator", 0) == 0;
+    UFunction* fn = grand ? ue::FindFunction(hit, "TriggerLift") : nullptr;
+    const char* how = "TriggerLift()";
+    bool ok = false;
+    if (fn) {
+        ue::Params p(fn);
+        ok = ue::Call(hit, fn, p.data());
+    } else {
+        fn = ue::FindFunction(hit, "TriggerMovingActor");
+        if (!fn) return;
+        ue::Params p(fn);
+        p.Set<bool>("TopLevelLever", wantTop);
+        ok = ue::Call(hit, fn, p.data());
+        how = wantTop ? "TriggerMovingActor(TopLevelLever=1)" : "TriggerMovingActor(TopLevelLever=0)";
+    }
+    MoverSeen& m = g_movers[tail];
+    m.echoUntil = Mono() + 4.0;
+    m.echoDest = wantTop ? 1 : 0;
+    ++g_pzlRx;
+    ++g_liftRx;
+    net::Log("partb: replayed %s::%s on %s (was top=%d) ok=%d", mcls.c_str(), how, tail.c_str(), top,
+             ok ? 1 : 0);
+}
+
 void SamplePuzzlesAndSpawners() {
     if (!state().peer.present) return;
     UObject* pawn = net::Pawn();
@@ -336,39 +481,29 @@ void SamplePuzzlesAndSpawners() {
         auto it = g_pzlSeen.find(tail);
         if (it == g_pzlSeen.end()) {
             g_pzlSeen[tail] = val;
+            // [R11-PLATE] first seen already pressed (rig run 10: the host landed on the
+            // plate as it came into range, so the press was learned, never sent).  The
+            // peer ignores a press its plate already shows, so this cannot echo.
+            if (val == 1) {
+                net::Log("partb: plate %s pressed on first sight (sent)", tail.c_str());
+                g_pzlQ.push_back(PzlEvent{g_nextPzlSeq++, tail, 1, 1, now});
+                ++g_pzlTx;
+            }
         } else if (val != it->second) {
+            net::Log("partb: plate %s %s here (sent)", tail.c_str(), val ? "pressed" : "released");
             it->second = val;
             g_pzlQ.push_back(PzlEvent{g_nextPzlSeq++, tail, 1, val, now});
             ++g_pzlTx;
         }
     }
 
-    // S31 & World/Dungeon Elevators: Moving objects, drawbridges, stone gates, non-hub elevators (TriggerMovingActor)
-    static const char* const kMovingClasses[] = {
-        "BP_Drawbridge_C", "BP_Electric_StoneGate_C", "BP_ProximaUnlockGate_C",
-        "BP_Circle_Wooden_Elevator_C", "BP_Grand_Elevator_02_C",
-        "BP_Grand_Elevator_Snow_C", "BP_FC_Elevator_C"
-    };
-    for (const char* mvCls : kMovingClasses) {
-        for (UObject* mv : ue::FindAllOf(mvCls)) {
-            if (!Live(mv) || Dist(myLoc, net::Loc(mv)) > 4500.0) continue;
-            const std::string tail = net::Tail(mv);
-            if (tail.empty()) continue;
-            int val = ue::GetBool(mv, "IsMoving") ? 1 : 0;
-            if (!val) {
-                UObject* so = nullptr;
-                if (ue::Get<UObject*>(mv, "As", so) && Live(so) && ue::GetBool(so, "MovedToEnd")) val = 2;
-            }
-            auto it = g_pzlSeen.find(tail);
-            if (it == g_pzlSeen.end()) {
-                g_pzlSeen[tail] = val;
-            } else if (val != 0 && val != it->second) {
-                it->second = val;
-                g_pzlQ.push_back(PzlEvent{g_nextPzlSeq++, tail, 4, val, now});
-                ++g_pzlTx;
-            }
-        }
-    }
+    // S31 & World/Dungeon Elevators: lifts and drawbridges (BPI_LiftCall::TriggerMovingActor).
+    // [R11-LIFT] The event is the ride's DESTINATION, taken on the IsMoving rising edge
+    // (destination = the opposite of the last resting top/bottom state).  The old code
+    // sent "IsMoving" and read a property literally named "As" (the real one is e.g.
+    // "As BPSO Wooden Elevator"), so the end state never registered, a second ride the
+    // same way was never sent, and the peer was driven with TopLevelLever=true every time.
+    SampleMovers(myLoc, now);
 
     // Hidden / Illusory walls (BP_HiddenWall_C & subclasses: AlreadyRevealed -> SolutionTriggered)
     for (UObject* hw : ue::FindAllOf("BP_HiddenWall_C")) {
@@ -413,8 +548,18 @@ void SamplePuzzlesAndSpawners() {
             g_pzlSeen[tail] = val;
         } else if (val == 1 && it->second == 0) {
             it->second = 1;
-            g_pzlQ.push_back(PzlEvent{g_nextPzlSeq++, tail, 7, 1, now});
-            ++g_pzlTx;
+            auto echo = g_bellEcho.find(tail);
+            if (echo != g_bellEcho.end() && now < echo->second) {
+                net::Log("partb: bell %s swing is the peer's own -- not sent back", tail.c_str());
+            } else {
+                g_pzlQ.push_back(PzlEvent{g_nextPzlSeq++, tail, 7, 1, now});
+                ++g_pzlTx;
+            }
+        } else if (val == 0 && it->second == 1) {
+            // [R11-BELL] the swing ended: re-arm, so the NEXT ring is sent too (the bell
+            // swings to the other side and builds the other bridge).  The old code
+            // never re-armed, so only the first ring of a session ever reached the peer.
+            it->second = 0;
         }
     }
 
@@ -526,25 +671,9 @@ void ApplyPeerPuzzle(int seq, const std::string& tail, int kind, int val) {
             return;
         }
     } else if (kind == 4) {
-        // S31 & World/Dungeon Elevators: Replay via BPI_LiftCall::TriggerMovingActor
-        static const char* const kMovingClasses[] = {
-            "BP_Drawbridge_C", "BP_Electric_StoneGate_C", "BP_ProximaUnlockGate_C",
-            "BP_Circle_Wooden_Elevator_C", "BP_Grand_Elevator_02_C",
-            "BP_Grand_Elevator_Snow_C", "BP_FC_Elevator_C"
-        };
-        for (const char* mvCls : kMovingClasses) {
-            for (UObject* mv : ue::FindAllOf(mvCls)) {
-                if (!Live(mv) || net::Tail(mv) != tail) continue;
-                if (UFunction* fn = ue::FindFunction(mv, "TriggerMovingActor")) {
-                    ue::Params p(fn);
-                    p.Set<bool>("TopLevelLever", val == 1);
-                    ue::Call(mv, fn, p.data());
-                    ++g_pzlRx;
-                    net::Log("partb: replayed %s::TriggerMovingActor on %s", mvCls, tail.c_str());
-                }
-                return;
-            }
-        }
+        // [R11-LIFT] val = destination (1 = top, 0 = bottom)
+        ApplyPeerMover(tail, val != 0);
+        return;
     } else if (kind == 6 && val == 1) {
         // Attack-dropped bridge (BP_MakeBridgeByAttack_C::SetBridgeLocBeginPlay)
         for (UObject* mb : ue::FindAllOf("BP_MakeBridgeByAttack_C")) {
@@ -563,6 +692,10 @@ void ApplyPeerPuzzle(int seq, const std::string& tail, int kind, int val) {
         // Bell bridge activator (BP_BellBridgeActivator_C::MoveBellToOneSide)
         for (UObject* bb : ue::FindAllOf("BP_BellBridgeActivator_C")) {
             if (!Live(bb) || net::Tail(bb) != tail) continue;
+            // already swinging here (rung on both sides at once): a second call would
+            // send it back to the side it is leaving
+            if (ue::GetBool(bb, "BellMoving")) return;
+            g_bellEcho[tail] = Mono() + 4.0;
             if (UFunction* fn = ue::FindFunction(bb, "MoveBellToOneSide")) {
                 ue::Params p(fn);
                 ue::Call(bb, fn, p.data());
@@ -711,6 +844,8 @@ void Reset() {
     g_dngList.clear();
     g_dngApplied.clear();
     g_pzlSeen.clear();
+    g_movers.clear();
+    g_bellEcho.clear();
     g_pzlQ.clear();
     g_lastRxPzlSeq = 0;
     g_ablName.clear();
@@ -816,13 +951,13 @@ void OnPeerLine(const std::string& line) {
 }
 
 std::string Status() {
-    return net::Fmt("partb=%s pulls:%d quirks:%d dng:%d pzl:%d/%d abl:%d seal:%s ngp:%d/%d/%d nm:%d/%d\n",
+    return net::Fmt("partb=%s pulls:%d quirks:%d dng:%d pzl:%d/%d abl:%d seal:%s ngp:%d/%d/%d nm:%d/%d lift:%d/%d/%d\n",
                     state().toggles.partB ? "on" : "off",
                     g_bossPulls, g_bossQuirksSynced, g_dngSynced,
                     g_pzlTx, g_pzlRx, g_ablSynced,
                     g_sealName.empty() ? "-" : g_sealName.c_str(),
                     g_ngpSeq, g_lastPeerNgpSeq, g_ngpVetoed,
-                    g_nmState, g_nmSynced);
+                    g_nmState, g_nmSynced, g_liftTx, g_liftRx, g_liftSkip);
 }
 
 bool OnCommand(const std::string& cmd, const std::string& rest) {

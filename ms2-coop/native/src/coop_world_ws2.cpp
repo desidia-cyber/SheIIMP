@@ -1,4 +1,4 @@
-// coop_world_ws2.cpp -- store A2: gap G1 (the missing save-object classes/fields)
+﻿// coop_world_ws2.cpp -- store A2: gap G1 (the missing save-object classes/fields)
 // and G1b (the typed value codec for ints and string arrays).
 //
 // WHY THIS IS A SEPARATE FILE.  The boolean half of G1 is a pure table edit in
@@ -1572,17 +1572,52 @@ std::string Ws2Status() {
                     gLeaks);
 }
 
+// [R11-GATELIVE] a gate timeline that already ran (or is running) here: MoveGate
+// again could replay it.  false when the actor has no such live timeline.
+static bool GateTimelineBusy(ue::UObject* gate, float* posOut, bool* playOut) {
+    ue::UObject* tl = nullptr;
+    if (!ue::Get<ue::UObject*>(gate, "Timeline_Gate", tl) || !net::Valid(tl)) return false;
+    float pos = 0.0f;
+    bool playing = false;
+    if (ue::UFunction* gp = ue::FindFunction(tl, "GetPlaybackPosition")) {
+        ue::Params pp(gp);
+        if (ue::Call(tl, gp, pp.data())) pos = pp.Get<float>("ReturnValue");
+    }
+    if (ue::UFunction* ip = ue::FindFunction(tl, "IsPlaying")) {
+        ue::Params pp(ip);
+        if (ue::Call(tl, ip, pp.data())) playing = pp.Get<bool>("ReturnValue");
+    }
+    if (posOut) *posOut = pos;
+    if (playOut) *playOut = playing;
+    return playing || pos > 0.01f;
+}
+
+void GateLiveMove(ue::UObject* gate, const char* why) {
+    float pos = 0.0f;
+    bool playing = false;
+    if (GateTimelineBusy(gate, &pos, &playing)) {
+        net::Log("ws gate live: %s already moving/moved here (pos=%.2f playing=%d) -- %s",
+                 ue::GetClassName(gate).c_str(), pos, playing ? 1 : 0, why);
+        return;
+    }
+    ue::UFunction* mg = ue::FindFunction(gate, "MoveGate");
+    if (!mg) return;
+    ue::Params pm(mg);
+    const bool ok = ue::Call(gate, mg, pm.data());
+    net::Log("ws gate live: %s.MoveGate() ok=%d -- %s", ue::GetClassName(gate).c_str(), ok ? 1 : 0, why);
+}
+
 void Ws2OnApplied(int kind, int field, ue::UObject* obj, int how) {
-    if (!On()) return;
+    (void)kind;
     (void)field;
-    (void)how;
+    if (!obj || !net::Valid(obj)) return;
+    const std::string cls = ue::GetClassName(obj);
+    if (cls.size() < 20 || cls.compare(0, 20, "BPSO_MovingObject_C") != 0) return;
+    if (!On()) return;
     // BPSO_MovingObject_C.MovedToEnd: setting the save flag does not move the
     // drawbridge; the actor's own BPI_LiftCall action does.  It is off by default
     // because it physically moves world geometry (a test-only opt-in:
     // WS2_MOVING.txt in the coop dir); everything else ignores this hook.
-    if (!obj || !net::Valid(obj)) return;
-    const std::string cls = ue::GetClassName(obj);
-    if (cls.size() < 20 || cls.compare(0, 20, "BPSO_MovingObject_C") != 0) return;
     if (!net::FileExists("WS2_MOVING.txt")) {
         net::Log("ws2 moving: %s.MovedToEnd set; the actor action is gated off "
                  "(WS2_MOVING.txt)", cls.c_str());

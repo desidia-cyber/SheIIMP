@@ -1,4 +1,4 @@
-// coop_state.h -- shared contract for the native Mortal Shell II co-op DLL.
+﻿// coop_state.h -- shared contract for the native Mortal Shell II co-op DLL.
 //
 // This header is the ONLY thing the porting modules share. It is deliberately
 // dependency-free: it includes <cstdint> <string> <vector> <functional> and
@@ -1926,6 +1926,7 @@ void LabGod(const std::string& arg);      // labgod 0|1 -- lab only: keep own he
 bool LabGodOn();                          // [R10-LABGOD] hithook vetoes hits on our pawn
 void InterDump(const std::string& arg);   // [R10-INTERDUMP] interdump [owner] [go] [call <IA>]
 void Comp(const std::string& arg);        // [R10-INTERDUMP] areacomp <hit> <CompProp> [go]
+void Prop(const std::string& arg);        // [R11-LAB] areaprop <hit> <Prop...> | <hit> call <Fn> [bool]
 void Reset();                             // world change: drop the cache
 }
 // [R9-AREA] end
@@ -2005,6 +2006,8 @@ void TestFixReset();                         // fixreset  (harness fixture reset
 // Called after a successful store-A apply: kinds whose flip also needs the actor's
 // own action (BPSO_MovingObject_C) do it here; every other kind ignores it.
 void Ws2OnApplied(int kind, int field, ue::UObject* obj, int how);
+// [R11-GATELIVE] MoveGate() on a stone gate unless its Timeline_Gate already ran here
+void GateLiveMove(ue::UObject* gate, const char* why);
 // True for a (kind, field) row that G1 added (the store-A2 verdict needs one).
 bool IsNewWsRow(int kind, int field);
 // "Class.Field" for a (kind, field) row (the verdict text and the census lines).
