@@ -1,4 +1,4 @@
-// coop_world.cpp -- store A (world booleans), the store-A ledger, lifts, chests.
+﻿// coop_world.cpp -- store A (world booleans), the store-A ledger, lifts, chests.
 //
 // Ported from G:\Freespace\shell_coop\ms2-coop\mod\CoopMod\Scripts\main.lua:
 //   2197-2602  wsHash/wsBool/wsValid/wsMarkTrue, WSL.*, wsScan, wsBuildPayload,
@@ -1112,6 +1112,64 @@ void WsApplyOne(const std::string& key, const WsRow& e, int how) {
                     pd.Set<bool>("SaveState", true);
                     pd.Set<bool>("PlayAnimation", true);
                     ue::Call(owner, fnDis, pd.data());
+                }
+            }
+            // [R11-GATELIVE] A locked door the partner opened: the store-A flag alone only
+            // shows the next time the door loads, so open it now with the door's own
+            // function.  coop\GATELIVE_OFF.txt: field only, as before.
+            if (ok && how == 0 && owner && !net::FileExists("GATELIVE_OFF.txt")) {
+                const std::string ocls = ue::GetClassName(owner);
+                std::string gErr;
+                if (std::strcmp(kKinds[kind].cls, "BPSO_DoorLockedDungeon_C") == 0 &&
+                    std::strcmp(field, "DoorOpened") == 0) {
+                    const bool gOk = CallNoArg(owner, "OpenDoors", &gErr);
+                    net::Log("ws gate live: %s.OpenDoors() ok=%d %s", ocls.c_str(), gOk ? 1 : 0, gErr.c_str());
+                } else if (std::strcmp(kKinds[kind].cls, "BP_SO_SimpleBool_C") == 0 &&
+                           ocls.find("Lock_Door") != std::string::npos) {
+                    const bool gOk = CallBoolArg(owner, "DropLock", "FromSave", false);
+                    net::Log("ws gate live: %s.DropLock(FromSave=false) ok=%d", ocls.c_str(), gOk ? 1 : 0);
+                } else if (std::strcmp(kKinds[kind].cls, "BP_SO_SimpleBool_C") == 0 &&
+                           ocls.find("DoorLockedDungeon") != std::string::npos) {
+                    // rig 2026-11-30: the dungeon door's "opened" lives in its SimpleBool,
+                    // not in BPSO_DoorLockedDungeon.  Skip when its OpenDoor timeline already
+                    // ran here (the keys' own path can open it too).
+                    float pos = 0.0f;
+                    bool playing = false;
+                    ue::UObject* tl = nullptr;
+                    if (ue::Get<ue::UObject*>(owner, "OpenDoor", tl) && net::Valid(tl)) {
+                        if (ue::UFunction* gp = ue::FindFunction(tl, "GetPlaybackPosition")) {
+                            ue::Params pp(gp);
+                            if (ue::Call(tl, gp, pp.data())) pos = pp.Get<float>("ReturnValue");
+                        }
+                        if (ue::UFunction* ip = ue::FindFunction(tl, "IsPlaying")) {
+                            ue::Params pp(ip);
+                            if (ue::Call(tl, ip, pp.data())) playing = pp.Get<bool>("ReturnValue");
+                        }
+                    }
+                    if (playing || pos > 0.01f) {
+                        net::Log("ws gate live: %s already opening/open (timeline pos=%.2f playing=%d)",
+                                 ocls.c_str(), pos, playing ? 1 : 0);
+                    } else {
+                        const bool gOk = CallNoArg(owner, "OpenDoors", &gErr);
+                        net::Log("ws gate live: %s.OpenDoors() ok=%d %s", ocls.c_str(), gOk ? 1 : 0, gErr.c_str());
+                    }
+                } else if (std::strncmp(kKinds[kind].cls, "BPSO_MovingObject_C", 19) == 0 &&
+                           !ue::FindFunction(owner, "TriggerMovingActor") &&
+                           ue::FindFunction(owner, "MoveGate")) {
+                    // electric stone gates (BP_Electric_StoneGate_C, BP_ProximaUnlockGate_C):
+                    // no BPI_LiftCall, they move once by MoveGate().  (rig run 6: the ws2
+                    // hook could not resolve the owner, so this lives here with the others)
+                    GateLiveMove(owner, "partner moved it");
+                } else if (std::strcmp(kKinds[kind].cls, "BP_SO_SimpleBool_C") == 0 &&
+                           ocls.find("InteractionStoneGate") != std::string::npos) {
+                    // a button-operated stone gate (its "opened" is a SimpleBool, not
+                    // BPSO_MovingObject_C, so the ws2 MovingObject hook never sees it)
+                    GateLiveMove(owner, "partner pressed its button");
+                } else if (std::strcmp(kKinds[kind].cls, "BP_SO_SimpleBool_C") == 0 &&
+                           ocls.find("DungeonDoorKey") != std::string::npos) {
+                    // a key tombstone of a locked dungeon door the partner broke
+                    const bool gOk = CallNoArg(owner, "AlreadyDestroyed", &gErr);
+                    net::Log("ws gate live: %s.AlreadyDestroyed() ok=%d %s", ocls.c_str(), gOk ? 1 : 0, gErr.c_str());
                 }
             }
             // [R10-PROGRESSION] Live FinalBossManager / CorruptionCore refresh
