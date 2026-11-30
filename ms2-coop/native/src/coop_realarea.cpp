@@ -274,6 +274,7 @@ void Layers(const std::string& arg) {
 // areatomb -- every TombZone level-instance selector, and where it leads
 // ===========================================================================
 void Tombs(const std::string& arg) {
+    g_hits.clear();
     const std::vector<ue::UObject*> all = ue::FindAllOf("BP_LevelInstanceSelector_TombZone_C");
     const Vec3 me = net::Loc(net::Pawn());
     int n = 0;
@@ -313,7 +314,74 @@ void Tombs(const std::string& arg) {
 // areatombgo -- the game's OWN way in (InitiateTeleport)
 // ===========================================================================
 void TombGo(const std::string& arg) {
-    Hit* h = Pick(arg);
+    // `areatombgo plate` / `areatombgo near X Y`: the cached selector whose interior
+    // entrance (GetDungeonTeleportData) is nearest a pressure plate / that point
+    Hit* h = nullptr;
+    std::vector<std::string> f = Split(arg);
+    // `areatombgo tele X Y Z`: the nearest BP_STH_Entrance_Dungeon_C runs its own
+    // teleport event (fade, streaming wait, keep-core-world-loaded) to that point.
+    // The old TombZone selector class is gone in this build (rig run 5: 0 found).
+    if (!f.empty() && f[0] == "tele" && f.size() >= 4) {
+        ue::UObject* best = nullptr;
+        double bd = 1e30;
+        const Vec3 me = net::Loc(net::Pawn());
+        for (ue::UObject* e : ue::FindAllOf("BP_STH_Entrance_Dungeon_C")) {
+            if (!net::Valid(e)) continue;
+            const double d = Dist(me, net::Loc(e));
+            if (d < bd) { bd = d; best = e; }
+        }
+        if (!best) {
+            net::Log("areatombgo tele: no BP_STH_Entrance_Dungeon_C streamed in");
+            return;
+        }
+        ue::UFunction* fn = ue::FindFunction(best, "OnTeleportEvent_Event");
+        if (!fn) {
+            net::Log("areatombgo tele: %s has no OnTeleportEvent_Event", ue::GetName(best).c_str());
+            return;
+        }
+        ue::FVector at;
+        at.X = strtod(f[1].c_str(), nullptr);
+        at.Y = strtod(f[2].c_str(), nullptr);
+        at.Z = strtod(f[3].c_str(), nullptr);
+        ue::Params p(fn);
+        p.Set<ue::FVector>("Location", at);
+        const bool ok = ue::Call(best, fn, p.data());
+        net::Log("areatombgo tele: %s (d=%.0f) OnTeleportEvent_Event(%.0f %.0f %.0f) call=%d",
+                 ue::GetName(best).c_str(), bd, at.X, at.Y, at.Z, ok ? 1 : 0);
+        return;
+    }
+    if (!f.empty() && (f[0] == "plate" || f[0] == "near")) {
+        Vec3 want;
+        bool have = false;
+        if (f[0] == "near" && f.size() >= 3) {
+            want.X = strtod(f[1].c_str(), nullptr);
+            want.Y = strtod(f[2].c_str(), nullptr);
+            have = true;
+        } else {
+            for (ue::UObject* pp : ue::FindAllOf("BP_PressurePlateOpenDoor_C")) {
+                if (!net::Valid(pp)) continue;
+                want = net::Loc(pp);
+                have = true;
+                break;
+            }
+        }
+        if (!have) {
+            net::Log("areatombgo: no target point (no plate streamed in)");
+            return;
+        }
+        double best = 1e30;
+        for (Hit& c : g_hits) {
+            Vec3 d;
+            if (!DungeonTeleportData(c.obj, &d)) continue;
+            const double dx = d.X - want.X, dy = d.Y - want.Y;
+            const double dd = std::sqrt(dx * dx + dy * dy);
+            if (dd < best) { best = dd; h = &c; }
+        }
+        net::Log("areatombgo: target (%.0f %.0f) -> %s (dest %.0f away)", want.X, want.Y,
+                 h ? h->name.c_str() : "-", best);
+    } else {
+        h = Pick(arg);
+    }
     if (!h) {
         net::Log("areatombgo: no cached selector (run areatomb/areasweep first)");
         return;
@@ -432,6 +500,143 @@ void Comp(const std::string& arg) {
         puppet::StartTp(pawn, tl.X, tl.Y, tl.Z + 50.0);
         net::Log("areacomp: go -> (%s)", Where(tl).c_str());
     }
+}
+
+// [R11-LAB] areaprop <n|nearest|substring> <Prop> [Prop...] -- read properties of a
+// cached hit (1-byte = bool, 4 = int32, 8 = double; an object property prints its
+// class and, for a component, its world location).
+// areaprop <hit> call <Fn> [<BoolParam>=0|1] -- call a function with at most one bool
+// parameter (lab only: e.g. TriggerMovingActor TopLevelLever=1, DropLock FromSave=0).
+void Prop(const std::string& arg) {
+    std::vector<std::string> f = Split(arg);
+    if (f.size() < 2) {
+        net::Log("areaprop: usage areaprop <hit> <Prop...> | <hit> call <Fn> [Param=0|1]");
+        return;
+    }
+    Hit* h = Pick(f[0]);
+    if (!h || !net::Valid(h->obj)) {
+        net::Log("areaprop: no cached hit for '%s'", f[0].c_str());
+        return;
+    }
+    ue::UObject* o = h->obj;
+    if (f[1] == "face") {
+        // areaprop <hit> face [dist]: stand `dist` uu from the target (on the line from
+        // where we are now) and look at it -- for injected swings at a static target.
+        ue::UObject* pawn = net::Pawn();
+        if (!net::Valid(pawn)) return;
+        const double dist = f.size() > 2 ? strtod(f[2].c_str(), nullptr) : 140.0;
+        const Vec3 me = net::Loc(pawn);
+        const Vec3 t = net::Loc(o);
+        double dx = me.X - t.X, dy = me.Y - t.Y;
+        const double len = std::sqrt(dx * dx + dy * dy);
+        if (len < 1.0) { dx = 1.0; dy = 0.0; } else { dx /= len; dy /= len; }
+        const double px = t.X + dx * dist, py = t.Y + dy * dist, pz = t.Z + 100.0;
+        puppet::StartTp(pawn, px, py, pz);
+        const double yaw = std::atan2(t.Y - py, t.X - px) * 180.0 / 3.14159265358979323846;
+        if (ue::UFunction* fr = ue::FindFunction(pawn, "K2_SetActorRotation")) {
+            ue::FRotator r{};
+            r.Yaw = yaw;
+            ue::Params pr(fr);
+            pr.Set<ue::FRotator>("NewRotation", r);
+            pr.Set<bool>("bTeleportPhysics", true);
+            ue::Call(pawn, fr, pr.data());
+        }
+        if (ue::UObject* pc = net::PC()) {
+            if (ue::UFunction* sc = ue::FindFunction(pc, "SetControlRotation")) {
+                ue::FRotator r{};
+                r.Yaw = yaw;
+                ue::Params ps(sc);
+                ps.Set<ue::FRotator>("NewRotation", r);
+                ue::Call(pc, sc, ps.data());
+            }
+        }
+        net::Log("areaprop: face %s from (%.0f %.0f %.0f) yaw %.0f", h->name.c_str(), px, py, pz, yaw);
+        return;
+    }
+    if (f[1] == "tl" && f.size() > 2) {
+        // areaprop <hit> tl <TimelineProp>: a UTimelineComponent's play head
+        ue::UObject* tl = nullptr;
+        if (!ue::Get<ue::UObject*>(o, f[2].c_str(), tl) || !net::Valid(tl)) {
+            net::Log("areaprop: %s has no live timeline '%s'", h->name.c_str(), f[2].c_str());
+            return;
+        }
+        float pos = -1.0f, len = -1.0f;
+        bool playing = false;
+        if (ue::UFunction* g = ue::FindFunction(tl, "GetPlaybackPosition")) {
+            ue::Params p(g);
+            if (ue::Call(tl, g, p.data())) pos = p.Get<float>("ReturnValue");
+        }
+        if (ue::UFunction* g = ue::FindFunction(tl, "GetTimelineLength")) {
+            ue::Params p(g);
+            if (ue::Call(tl, g, p.data())) len = p.Get<float>("ReturnValue");
+        }
+        if (ue::UFunction* g = ue::FindFunction(tl, "IsPlaying")) {
+            ue::Params p(g);
+            if (ue::Call(tl, g, p.data())) playing = p.Get<bool>("ReturnValue");
+        }
+        net::Log("areaprop: %s %s timeline %s pos=%.2f/%.2f playing=%d", h->cls.c_str(), h->name.c_str(),
+                 f[2].c_str(), pos, len, playing ? 1 : 0);
+        return;
+    }
+    if (f[1] == "call" && f.size() > 2) {
+        ue::UFunction* fn = ue::FindFunction(o, f[2].c_str());
+        if (!fn) {
+            net::Log("areaprop: %s has no function %s", h->name.c_str(), f[2].c_str());
+            return;
+        }
+        ue::Params p(fn);
+        std::string pdesc;
+        if (f.size() > 3) {
+            const size_t eq = f[3].find('=');
+            if (eq != std::string::npos) {
+                const std::string pn = f[3].substr(0, eq);
+                const bool v = f[3].substr(eq + 1) == "1";
+                p.Set<bool>(pn.c_str(), v);
+                pdesc = pn + "=" + (v ? "1" : "0");
+            }
+        }
+        const bool ok = ue::Call(o, fn, p.data());
+        net::Log("areaprop: %s %s . %s(%s) call=%d", h->cls.c_str(), h->name.c_str(), f[2].c_str(),
+                 pdesc.c_str(), ok ? 1 : 0);
+        return;
+    }
+    std::string out;
+    for (size_t i = 1; i < f.size(); ++i) {
+        int32_t off = -1, size = 0;
+        if (!ue::PropSlot(o, f[i].c_str(), off, size)) {
+            out += " " + f[i] + "=?";
+            continue;
+        }
+        if (size == 1) {
+            out += net::Fmt(" %s=%d", f[i].c_str(), ue::GetBool(o, f[i].c_str()) ? 1 : 0);
+        } else if (size == 4) {
+            int32_t v = 0;
+            ue::Get<int32_t>(o, f[i].c_str(), v);
+            out += net::Fmt(" %s=%d", f[i].c_str(), (int)v);
+        } else if (size == 8) {
+            ue::UObject* po = nullptr;
+            ue::Get<ue::UObject*>(o, f[i].c_str(), po);
+            if (po && ue::PlausiblePtr(po) && net::Valid(po)) {
+                std::string loc;
+                if (ue::UFunction* gl = ue::FindFunction(po, "K2_GetComponentLocation")) {
+                    ue::Params gp(gl);
+                    if (ue::Call(po, gl, gp.data())) {
+                        const ue::FVector v = gp.Get<ue::FVector>("ReturnValue");
+                        loc = net::Fmt("@(%.0f %.0f %.0f)", v.X, v.Y, v.Z);
+                    }
+                }
+                out += net::Fmt(" %s=%s%s", f[i].c_str(), ue::GetClassName(po).c_str(), loc.c_str());
+            } else {
+                double d = 0.0;
+                ue::Get<double>(o, f[i].c_str(), d);
+                out += net::Fmt(" %s=%.3f", f[i].c_str(), d);
+            }
+        } else {
+            out += net::Fmt(" %s=<size %d>", f[i].c_str(), (int)size);
+        }
+    }
+    net::Log("areaprop: %s %s at (%s):%s", h->cls.c_str(), h->name.c_str(), Where(net::Loc(o)).c_str(),
+             out.c_str());
 }
 
 void Reset() { g_hits.clear(); InjectReset(); }
