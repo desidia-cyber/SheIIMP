@@ -95,7 +95,34 @@ UObject* FindCinematicByTail(const std::string& tail) {
     return nullptr;
 }
 
+// [R11-FT] A long jump is a fast travel only when it is not a death respawn.  Rig
+// 2026-11-30: the host died next to a lift, the co-op respawn put it on a checkpoint
+// 4 km away, and the old rule (any >2500 uu jump landing near a beacon) pulled the
+// guest there too.  The game's own fast-travel ability notify (GA_Traversal_FastTravel*
+// .OnFastTravelNotify) is hooked as the positive signal and logged.
+double g_ftNotifyAt = -1.0e9;
+double g_lastDeathSeenAt = -1.0e9;
+unsigned g_lastDeathSerial = 0;
+bool g_ftHooked = false;
+
+bool OnFastTravelNotifyPre(UObject* self, UFunction*, void*) {
+    if (self && ue::GetClassName(self).find("FastTravel") != std::string::npos) {
+        g_ftNotifyAt = net::Now();
+        net::Log("beacon: fast-travel notify (%s)", ue::GetClassName(self).c_str());
+    }
+    return false;   // never veto
+}
+
 void SampleLocalBeacon() {
+    if (!g_ftHooked) {
+        g_ftHooked = ue::HookPreSkipName("OnFastTravelNotify", &OnFastTravelNotifyPre);
+        if (g_ftHooked) net::Log("beacon: hooked OnFastTravelNotify");
+    }
+    {
+        const DeathState& ds = state().death;
+        if (ds.pending || ds.selfAlive == 0 || ds.serial != g_lastDeathSerial) g_lastDeathSeenAt = net::Now();
+        g_lastDeathSerial = ds.serial;
+    }
     UObject* pawn = net::Pawn();
     if (!Live(pawn)) return;
     const Vec3 myLoc = net::Loc(pawn);
@@ -125,9 +152,28 @@ void SampleLocalBeacon() {
         }
     }
     // Host fast-traveled to a beacon (>2500 uu jump landing within 1200 uu of a beacon)
-    if (jumpedFar && Live(nearestBeacon) && state().local.role == "host") {
-        activeBeacon = nearestBeacon;
-        newState = 3;
+    // [R11-FT] state 3 is held for 3 s: the line only carries the CURRENT state, so a
+    // one-sample state 3 was lost whenever that datagram was, and the guest stayed behind.
+    static double s_ftUntil = 0.0;
+    static std::string s_ftTail;
+    const double nowW = static_cast<double>(net::Wall());
+    const bool afterDeath = net::Now() - g_lastDeathSeenAt < 20.0;
+    if (jumpedFar && Live(nearestBeacon) && state().local.role == "host" && afterDeath) {
+        net::Log("beacon: long jump to %s right after a death -- a respawn, not a fast travel",
+                 net::Tail(nearestBeacon).c_str());
+    }
+    if (jumpedFar && Live(nearestBeacon) && state().local.role == "host" && !afterDeath) {
+        net::Log("beacon: fast-travel notify %.0fs ago",
+                 net::Now() - g_ftNotifyAt < 1.0e8 ? net::Now() - g_ftNotifyAt : -1.0);
+        s_ftUntil = nowW + 3.0;
+        s_ftTail = net::Tail(nearestBeacon);
+        net::Log("beacon: host fast-travel landing at %s", s_ftTail.c_str());
+    }
+    if (nowW < s_ftUntil && !s_ftTail.empty()) {
+        if (UObject* ft = FindBeaconByTail(s_ftTail)) {
+            activeBeacon = ft;
+            newState = 3;
+        }
     }
 
     const std::string tail = activeBeacon ? net::Tail(activeBeacon) : "";
@@ -211,16 +257,13 @@ void ApplyPeerBeacon(int seq, const std::string& tail, int st) {
         if (Live(pawn)) {
             const Vec3 dst = net::Loc(b);
             if (Dist(net::Loc(pawn), dst) > 1500.0) {
-                if (UFunction* fnTp = ue::FindFunction(pawn, "K2_TeleportTo")) {
-                    ue::Params p(fnTp);
-                    ue::FVector loc{dst.X, dst.Y, dst.Z + 120.0};
-                    ue::FRotator rot{0.0, 0.0, 0.0};
-                    p.Set<ue::FVector>("DestLocation", loc);
-                    p.Set<ue::FRotator>("DestRotation", rot);
-                    ue::Call(pawn, fnTp, p.data());
-                    ++g_bcFollowCount;
-                    net::Log("beacon: followed host fast-travel to %s", tail.c_str());
-                }
+                // [R11-FT] the `tp` primitive, not a bare K2_TeleportTo: it hovers the pawn
+                // until the far ground has streamed in (a bare teleport to an unstreamed
+                // beacon drops the guest through the world).
+                puppet::StartTp(pawn, dst.X, dst.Y, dst.Z + 120.0);
+                ++g_bcFollowCount;
+                net::Log("beacon: followed host fast-travel to %s (%.0f %.0f %.0f)", tail.c_str(),
+                         dst.X, dst.Y, dst.Z);
             }
         }
     }

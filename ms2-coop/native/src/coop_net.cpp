@@ -3296,6 +3296,8 @@ void RunCommands() {
             area::InterDump(rest);
         } else if (cmd == "areacomp") {       // [R10-INTERDUMP]
             area::Comp(rest);
+        } else if (cmd == "areaprop") {       // [R11-LAB]
+            area::Prop(rest);
         // [R9-AREA] end
         // [R8-APPEAR] begin -- the game's own equipment writers (coop_equip.cpp):
         // shell / skin / mask / clothing / dark form on the LOCAL player, so the
