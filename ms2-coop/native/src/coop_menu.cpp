@@ -37,6 +37,45 @@ using ue::UObject;
 using ue::UFunction;
 
 bool g_open = false;
+UObject* g_hiddenTitleWidget = nullptr;
+uint8_t g_savedTitleVis = 0;
+
+// Hide WBP_MainMenu_C while the F9 AHUD overlay is open on the title screen so
+// Slate title-menu widgets never bleed on top of (or steal keys from) the Co-op menu.
+void SyncTitleMenuVisibility(bool hideTitle) {
+    if (hideTitle) {
+        if (g_hiddenTitleWidget && ue::IsValid(g_hiddenTitleWidget)) return;
+        g_hiddenTitleWidget = nullptr;
+        for (UObject* w : ue::FindAllOf("WBP_MainMenu_C")) {
+            if (!w || !ue::IsValid(w)) continue;
+            if (ue::GetFullName(w).find("Default__") != std::string::npos) continue;
+            uint8_t curVis = 0; // ESlateVisibility::Visible
+            if (UFunction* fnGet = ue::FindFunction(w, "GetVisibility")) {
+                ue::Params pg(fnGet);
+                if (ue::Call(w, fnGet, pg.data())) curVis = pg.Get<uint8_t>("ReturnValue");
+            }
+            if (curVis == 1 || curVis == 2) continue; // already Collapsed/Hidden
+            if (UFunction* fnSet = ue::FindFunction(w, "SetVisibility")) {
+                ue::Params ps(fnSet);
+                ps.Set<uint8_t>("InVisibility", 1); // ESlateVisibility::Collapsed
+                if (ue::Call(w, fnSet, ps.data())) {
+                    g_hiddenTitleWidget = w;
+                    g_savedTitleVis = curVis;
+                }
+            }
+            break;
+        }
+    } else {
+        if (g_hiddenTitleWidget && ue::IsValid(g_hiddenTitleWidget)) {
+            if (UFunction* fnSet = ue::FindFunction(g_hiddenTitleWidget, "SetVisibility")) {
+                ue::Params ps(fnSet);
+                ps.Set<uint8_t>("InVisibility", g_savedTitleVis);
+                ue::Call(g_hiddenTitleWidget, fnSet, ps.data());
+            }
+        }
+        g_hiddenTitleWidget = nullptr;
+    }
+}
 bool g_hudHooked = false;
 bool g_coopBtnShown = false;
 int  g_sel = 0;        // 0=Network, 1=Identity, 2=Password, 3=Server(LAN), 4=Port(LAN), 5=Host, 6=Join, 7=Disconnect, 8=RestartApp
@@ -422,6 +461,7 @@ void HandleInput() {
     if (KeyJustPressed(VK_F9)) {
         g_open = !g_open;
         g_editing = false;
+        SyncTitleMenuVisibility(g_open);
         net::Log("menu: F9 -> %s (HUD draws seen so far: %u)", g_open ? "open" : "closed", g_drawCount);
         return;
     }
@@ -431,7 +471,7 @@ void HandleInput() {
 
     if (KeyJustPressed(VK_ESCAPE)) {
         if (g_editing) g_editing = false;
-        else g_open = false;
+        else { g_open = false; SyncTitleMenuVisibility(false); }
         return;
     }
 
@@ -834,6 +874,7 @@ void Tick2() {
 
 void Reset() {
     g_coopBtnShown = false;
+    SyncTitleMenuVisibility(false);
 }
 
 bool IsOpen() { return g_open; }
@@ -841,6 +882,7 @@ bool IsOpen() { return g_open; }
 void Toggle() {
     g_open = !g_open;
     g_editing = false;
+    SyncTitleMenuVisibility(g_open);
     net::Log("menu: F9 -> %s (HUD draws seen so far: %u)", g_open ? "open" : "closed", g_drawCount);
 }
 
