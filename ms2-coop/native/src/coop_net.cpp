@@ -1292,6 +1292,31 @@ bool FileExists(const std::string& name) {
     return !w.empty() && GetFileAttributesW(w.c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
+// [R13-VERSION] the co-op version both partners must share (bump with the package).
+const char* const kModVersion = "1.1.4";
+std::string g_verMismatch;
+std::string VersionMismatch() { return g_verMismatch; }
+
+// What this client announces: kModVersion, or (lab only) the first line of
+// MODVER_FAKE.txt, so the rig can play an old partner without an old build.
+const char* WireModVersion() {
+    static std::string s_ver;
+    static bool s_init = false;
+    if (!s_init) {
+        s_init = true;
+        std::string t;
+        if (ReadText("MODVER_FAKE.txt", &t)) {
+            for (char c : t) {
+                if (c == '\r' || c == '\n') break;
+                if (c != '"' && c != '\\') s_ver += c;
+            }
+        }
+        if (s_ver.empty()) s_ver = kModVersion;
+        else Log("[R13-VERSION] MODVER_FAKE.txt: announcing co-op %s", s_ver.c_str());
+    }
+    return s_ver.c_str();
+}
+
 // ---------------------------------------------------------------------------
 // log -- main.lua:85-94.  "[HH:MM:SS][<me>] <msg>" on stdout and appended to
 // probe.log, flushed per line (the harness tails it live).
@@ -1885,7 +1910,7 @@ void Publish() {
     line.reserve(4096);
     const uint64_t jsonT0 = ue::CostNow();
     AppendFmt(&line,
-              "{\"t\":\"p\",\"id\":\"%s\",\"sq\":%lld,\"ses\":%u,"
+              "{\"t\":\"p\",\"id\":\"%s\",\"sq\":%lld,\"ses\":%u,\"mv\":\"%s\","
               "\"x\":%.2f,\"y\":%.2f,\"z\":%.2f,"
               "\"vx\":%.1f,\"vy\":%.1f,\"vz\":%.1f,"
               "\"yaw\":%.1f,\"pitch\":%.1f,"
@@ -1893,7 +1918,7 @@ void Publish() {
               "\"mseq\":\"%s\",\"mpos\":%.3f,\"mrate\":%.3f,\"mid\":%d,"
               "\"body\":\"%s\",\"apart\":\"%s\",\"wpn\":\"%s\",\"wsock\":\"%s\","
               "\"wpns\":%s,\"lk\":\"%s\"",
-              L.me.c_str(), (long long)L.seq, SessionId(), L.pos.X, L.pos.Y, L.pos.Z, L.vel.X, L.vel.Y,
+              L.me.c_str(), (long long)L.seq, SessionId(), WireModVersion(), L.pos.X, L.pos.Y, L.pos.Z, L.vel.X, L.vel.Y,
               L.vel.Z, L.rot.Yaw, L.rot.Pitch, L.anim.c_str(), L.speed,
               L.montage.path.c_str(), mpos, mrate, mid, L.body.c_str(), L.apart.c_str(),
               L.wpn.c_str(), L.wsock.c_str(), wpns.c_str(), appear::Mine().c_str());
@@ -2410,6 +2435,33 @@ static bool ApplyPeerPacket() {
     // main.lua:1947 -- no "x" means the packet is useless: nothing else updates.
     double x = 0.0;
     if (!KvNum(line, "x", &x)) return true;
+
+    // [R13-VERSION] two different co-op builds drift apart silently (wire members
+    // and rules differ), so a partner on another version is not synced at all: no
+    // puppet, no world, no combat.  An old build sends no "mv".  The toast and the
+    // F9 menu say why.  Kill switch: VERCHECK_OFF.txt.
+    {
+        static int s_verOff = -1;
+        if (s_verOff < 0) s_verOff = FileExists("VERCHECK_OFF.txt") ? 1 : 0;
+        std::string mv;
+        const bool hasMv = KvStr(line, "mv", &mv) && !mv.empty();
+        if (!s_verOff && (!hasMv || mv != kModVersion)) {
+            const std::string why = Fmt("Partner runs co-op %s, you run %s -- update both",
+                                        hasMv ? mv.c_str() : "1.1.3 or older", kModVersion);
+            if (why != g_verMismatch) {
+                g_verMismatch = why;
+                Log("[R13-VERSION] %s -- the partner is ignored", why.c_str());
+            }
+            P.present = false;
+            P.live = false;
+            P.ready = false;
+            return true;
+        }
+        if (!g_verMismatch.empty()) {
+            Log("[R13-VERSION] partner now runs co-op %s -- syncing", mv.c_str());
+            g_verMismatch.clear();
+        }
+    }
 
     double num = 0.0;
     if (KvNum(line, "spd", &num)) P.speed = num;   // `peerSpeed = m.spd or peerSpeed`
@@ -3192,6 +3244,10 @@ void RunCommands() {
         } else if (cmd == "wa2arraytest") {
             // [R5-WORLD] the FString-array write path (ParseIntoArray + property write)
             world::Wa2ArrayTest();
+        } else if (cmd == "tagtest") {
+            progress::TagTest(rest);
+        } else if (cmd == "savenow") {
+            puppet::LabSaveNow();
         } else if (cmd == "wptest") {
             progress::TestWp();
         } else if (cmd == "mapsdump") {
@@ -3354,6 +3410,10 @@ void RunCommands() {
             dialog::CmdVote(rest);
         } else if (cmd == "dlgvotesim") {
             dialog::CmdVoteSim(rest);
+        } else if (cmd == "dlgscan") {      // [R12-DLGSCAN]
+            dialog::CmdScan(rest);
+        } else if (cmd == "camdump") {      // [R12-CAMDUMP]
+            dialog::CmdCamDump(rest);
         } else if (cmd == "cineplay") {
             dialog::CmdCinePlay(rest);
         } else if (cmd == "cinestop") {

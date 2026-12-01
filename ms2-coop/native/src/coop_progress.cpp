@@ -76,6 +76,9 @@
 #include <cstring>
 #include <functional>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <sstream>
 #include <utility>
 #include <vector>
 
@@ -179,6 +182,13 @@ StrNumMap g_wdLast;          // WP.d.last  : layer name -> net::Now() of the las
 StrStrMap g_wdOk;            // WP.d.ok    : layer name -> "2" / "23" accumulator (main.lua:3096)
 StrStrMap g_wbOk;            // WP.b.ok    : key -> "live" | "base"      (main.lua:2779)
 StrStrMap g_wqOk;            // WP.q.ok    : name -> "add"|"remove"|"count"|"countset"|"stage"|"turnin"|"set"
+// [R12-WQSTICK] when a peer narrative tag was applied here (Mono seconds): a tag that is
+// gone again within kStickSecs did not HOLD (the game refused it), it was not removed by
+// this player -- publishing that as a "-1" made the host delete its own story tag
+// (r12_dlg2/r12_dlg3: Dialogue.NPC.Shellkeeper.IntroComplete, Genessa.PrepareForFirstCombat).
+std::unordered_map<std::string, double> g_tagAppliedAt;
+constexpr double kStickSecs = 30.0;
+std::unordered_set<std::string> g_tagResaved;   // [R12-WQRESAVE] re-applied once
 StrStrMap g_qHist;           // WP.q.hist  : name -> the exact "+"/"-" sequence (main.lua:2890)
                              // The shared WpSet::histMap keeps the bitmask the header documents
                              // (bit0 = a "+" happened, bit1 = a "-" happened), but wpJudge's
@@ -508,7 +518,9 @@ bool WbRead(ue::UObject* h, const std::string& owner, const std::string& vn, cha
 }
 
 // main.lua:3029 / 3128 / 3147 -- AddNarrativeTag / RemoveNarrativeTag({TagName=...}, false)
-bool TagCall(ue::UObject* q, const char* fnName, const std::string& tag) {
+int TagPresentAny(ue::UObject* q, const std::string& want);
+int TagCountAny(ue::UObject* q);
+bool TagCall(ue::UObject* q, const char* fnName, const std::string& tag, bool saveToDisk = false) {
     if (!q || tag.empty()) return false;
     ue::UFunction* f = ue::FindFunction(q, fnName);
     if (!f) return false;
@@ -516,7 +528,7 @@ bool TagCall(ue::UObject* q, const char* fnName, const std::string& tag) {
     FGameplayTag t;
     t.TagName = FN(tag);
     p.Set<FGameplayTag>("Tag", t);
-    p.Set<bool>("SaveToDisk", false);
+    p.Set<bool>("SaveToDisk", saveToDisk);
     return ue::Call(q, f, p.data());
 }
 
@@ -1442,10 +1454,65 @@ void WqScan() {
         std::vector<std::string> names;
         names.reserve(qset.mine.Size());
         for (const auto& it : qset.mine.Items()) names.push_back(it.key);
+        // [R13-WQMASS] r13_b1: the host's party-wipe world reset left the quest log's tag
+        // container empty for ~24 s; every tag went out as a removal and the guest dropped
+        // Character.Unlocked.Map & co. until they came back.  A drop of several presence
+        // keys at once (half or more of what we hold) is a reload, not play: hold it until
+        // it has lasted kMassHoldSecs.  Kill switch WQMASS_OFF.txt.
+        static double s_massSince = 0.0;
+        constexpr double kMassHoldSecs = 60.0;
+        {
+            int present = 0, gone = 0;
+            for (const std::string& name : names) {
+                if (name.empty() || !WqPresence(name[0]) || qset.mine.Get(name, 0) != 1) continue;
+                ++present;
+                if (now.Find(name) == nullptr) ++gone;
+            }
+            if (primed && gone >= 3 && gone * 2 >= present && !net::FileExists("WQMASS_OFF.txt")) {
+                if (s_massSince == 0.0) {
+                    s_massSince = Mono();
+                    net::Log("wq: [R13-WQMASS] %d of %d presence keys vanished at once -- held as a "
+                             "reload, not sent as removals", gone, present);
+                }
+                if (Mono() - s_massSince < kMassHoldSecs) names.clear();
+                else net::Log("wq: [R13-WQMASS] the drop of %d keys lasted %.0f s -- sending it",
+                              gone, Mono() - s_massSince);
+            } else if (s_massSince != 0.0) {
+                net::Log("wq: [R13-WQMASS] the held drop ended after %.0f s (gone now %d of %d)",
+                         Mono() - s_massSince, gone, present);
+                s_massSince = 0.0;
+            }
+        }
         for (const std::string& name : names) {
             if (qset.mine.Get(name, 0) != 1) continue;
             if (now.Find(name) != nullptr) continue;
             if (name.empty() || !WqPresence(name[0])) continue;
+            {
+                auto ap = g_tagAppliedAt.find(name);
+                // [R12-WQRESAVE] a peer tag applied DURING the peer's conversation was gone
+                // within a second (r12_vote1), while the same call outside a conversation
+                // holds (r12_arena3 tagtest).  Re-apply it once with SaveToDisk=true so a
+                // reload from the save object keeps it.  Kill switch WQRESAVE_OFF.txt.
+                if (ap != g_tagAppliedAt.end() && Mono() - ap->second < kStickSecs &&
+                    name.size() > 2 && name[0] == 't' && !g_tagResaved.count(name) &&
+                    !net::FileExists("WQRESAVE_OFF.txt")) {
+                    g_tagResaved.insert(name);
+                    ue::UObject* ql = QuestLog();
+                    const bool ok = net::Valid(ql) && TagCall(ql, "AddNarrativeTag", name.substr(2), true);
+                    ap->second = Mono();
+                    net::Log("wq: [R12-WQRESAVE] peer %s did not hold here -- re-applied with SaveToDisk ok=%d",
+                             name.c_str(), ok ? 1 : 0);
+                    continue;
+                }
+                if (ap != g_tagAppliedAt.end() && Mono() - ap->second < kStickSecs &&
+                    !net::FileExists("WQSTICK_OFF.txt")) {
+                    qset.mine.Set(name, 0);   // not ours, not published as a removal
+                    g_tagAppliedAt.erase(ap);
+                    net::Log("wq: [R12-WQSTICK] peer %s did not hold here -- NOT sent back as a removal",
+                             name.c_str());
+                    continue;
+                }
+            }
             Put(qset, name, -1, primed);
             if (primed) {
                 qset.removed.Add(name);
@@ -1890,7 +1957,23 @@ void WqApply() {
                 bool ok = true;
                 const bool isAdd = (std::strcmp(want, "add") == 0);
                 if (kind == 't') {
+                    // [R12-WQPROBE] a tag add that "succeeds" but leaves no tag is the
+                    // poisoned-session symptom (a swallowed fault earlier): warn on it.  The
+                    // full before/after line only with WQPROBE.txt in the coop dir.
+                    static int s_wqProbe = -1;
+                    if (s_wqProbe < 0) s_wqProbe = net::FileExists("WQPROBE.txt") ? 1 : 0;
+                    const int pb = s_wqProbe ? TagPresentAny(q, id) : -1;
+                    const int cb = s_wqProbe ? TagCountAny(q) : -1;
                     ok = TagCall(q, isAdd ? "AddNarrativeTag" : "RemoveNarrativeTag", id);
+                    const int pa = TagPresentAny(q, id);
+                    if (s_wqProbe) {
+                        ue::UObject* ql = QuestLog();
+                        net::Log("wq: [R12-WQPROBE] %s %s q=%p ql=%p same=%d present %d->%d count %d->%d",
+                                 isAdd ? "add" : "remove", id.c_str(), (void*)q, (void*)ql, q == ql ? 1 : 0,
+                                 pb, pa, cb, TagCountAny(q));
+                    } else if (ok && isAdd && pa == 0) {
+                        net::Log("wq: WARNING add %s returned ok but the tag is not present", id.c_str());
+                    }
                 } else if (kind == 'a') {
                     ok = QuestCall(q, "AddNewQuest", id);
                 } else if (kind == 'c') {
@@ -1902,6 +1985,7 @@ void WqApply() {
                 }
 
                 if (ok) {
+                    if (kind == 't' && isAdd) g_tagAppliedAt[e.name] = Mono();   // [R12-WQSTICK]
                     WqAdopt(e.name, isAdd ? 1 : -1, want, e.live);
                     if (isAdd) {
                         qset.removed.Erase(e.name);
@@ -2837,6 +2921,68 @@ std::string Status() {
 }
 
 // cmd.txt: wptest  (main.lua:3110)
+// [R12-TAGTEST] tagtest <tag> [save]   -- AddNarrativeTag(tag, save) and read it back
+//               tagtest check <tag>     -- is the tag in the quest log's NarrativeTags now?
+// Lab only: why a peer's dialogue tag does not hold on this side.
+namespace {
+int TagPresent(ue::UObject* q, const std::string& want) {
+    if (!net::Valid(q)) return -1;
+    const int32_t off = ue::PropOffset(q, "NarrativeTags");
+    if (off < 0) return -1;
+    ue::TArray<FGameplayTag> arr;
+    if (!ue::ReadMem(reinterpret_cast<uint8_t*>(q) + off, &arr, sizeof(arr))) return -1;
+    if (!arr.Data || arr.Num <= 0 || arr.Num > 8192) return 0;
+    for (int32_t i = 0; i < arr.Num; ++i) {
+        std::string tag;
+        if (NameStr(arr.Data[i].TagName, &tag) && tag == want) return 1;
+    }
+    return 0;
+}
+int TagCount(ue::UObject* q) {
+    const int32_t off = net::Valid(q) ? ue::PropOffset(q, "NarrativeTags") : -1;
+    if (off < 0) return -1;
+    ue::TArray<FGameplayTag> arr;
+    if (!ue::ReadMem(reinterpret_cast<uint8_t*>(q) + off, &arr, sizeof(arr))) return -1;
+    return arr.Num;
+}
+int TagPresentAny(ue::UObject* q, const std::string& want) { return TagPresent(q, want); }
+int TagCountAny(ue::UObject* q) { return TagCount(q); }
+}  // namespace
+
+void TagTest(const std::string& rest) {
+    std::istringstream in(rest);
+    std::string a, b;
+    in >> a >> b;
+    ue::UObject* q = QuestLog();
+    if (!net::Valid(q) || a.empty()) {
+        net::Log("tagtest: no quest log or no tag");
+        return;
+    }
+    if (a == "check") {
+        net::Log("tagtest: check %s present=%d count=%d", b.c_str(), TagPresent(q, b), TagCount(q));
+        return;
+    }
+    const bool save = (b == "save" || b == "1");
+    const int before = TagPresent(q, a);
+    const int nBefore = TagCount(q);
+    ue::UFunction* f = ue::FindFunction(q, "AddNarrativeTag");
+    bool ok = false;
+    ue::FName fn = FN(a);
+    if (f) {
+        ue::Params p(f);
+        FGameplayTag t;
+        t.TagName = fn;
+        p.Set<FGameplayTag>("Tag", t);
+        p.Set<bool>("SaveToDisk", save);
+        ok = ue::Call(q, f, p.data());
+    }
+    std::string back;
+    NameStr(fn, &back);
+    net::Log("tagtest: AddNarrativeTag(%s, save=%d) ok=%d fname=%u/%u back='%s' present %d->%d count %d->%d",
+             a.c_str(), save ? 1 : 0, ok ? 1 : 0, (unsigned)fn.ComparisonIndex, (unsigned)fn.Number,
+             back.c_str(), before, TagPresent(q, a), nBefore, TagCount(q));
+}
+
 void TestWp() { WpTest(); }
 
 // cmd.txt: qstest  (main.lua:3159)

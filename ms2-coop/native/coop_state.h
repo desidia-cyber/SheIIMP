@@ -1273,6 +1273,8 @@ void CmdChoice(const std::string& rest);    // dlgchoice <tag>  (outcome test)
 void CmdSelfTest(const std::string& rest);  // dlgselftest (the wire codec, no engine)
 void CmdVote(const std::string& rest);      // dlgvote <option>  (1-based; the vote channel)
 void CmdVoteSim(const std::string& rest);   // dlgvotesim (the resolution cases)
+void CmdScan(const std::string& rest);      // dlgscan: loaded dialogues with a real choice node
+void CmdCamDump(const std::string& rest);   // camdump: view target, camera vs pawn, widgets on screen
 void CmdCinePlay(const std::string& rest);  // cineplay [sequenceName] -- a REAL local cutscene
 void CmdCineStop(const std::string& rest);  // cinestop
 void CmdCineHold(const std::string& rest);  // cinehold <seconds> [name] -- test hold
@@ -1684,6 +1686,10 @@ bool WriteFile(const std::string& name, const std::string& text);
 bool AppendLine(const std::string& name, const std::string& text); // flushed per line
 bool FileExists(const std::string& name);
 bool RemoveFile(const std::string& name);
+// [R13-VERSION] "" while the partner runs the same co-op version, else a short
+// player-facing reason ("Partner runs co-op 1.1.3, you run 1.1.4").
+std::string VersionMismatch();
+extern const char* const kModVersion;
 
 // --- logging (main.lua:85-94) --------------------------------------------
 // Writes "[HH:MM:SS][<me>] <msg>\n" to stdout and appends+flushes probe.log.
@@ -1760,6 +1766,7 @@ namespace puppet {
 void Tick30(double dt);   // patrolTick, driveTick, travelTick
 void Tick2();             // bootTick (until Sync), body mesh, streamTick
 void Reset();
+void LabSaveNow();        // [R13-SAVESLOT] lab verb `savenow`: SaveToDisk(immediately)
 
 ue::UObject* Actor();
 ue::UObject* Mesh();                    // ANIM_MESH (nullptr before the body is ready)
@@ -2039,6 +2046,7 @@ std::string Status();                          // "wp=" line (main.lua:3337)
 // read-only: how many entries ActorInts/ActorBools/ActorFloats/ActorNames hold
 // right now, and every float/name entry as `owner|valueName = value`.
 void MapsDump(const std::string& arg);
+void TagTest(const std::string& rest);   // [R12-TAGTEST] tagtest
 void TestWp();      // wptest  (store B chest + narrative tag + data layer)
 void TestQs();      // qstest  (add + complete a quest)
 void TestQs2();     // qs2test (stage / counter / turn-in / tracked / relationship)
