@@ -528,8 +528,11 @@ void OnDrawHUD(UObject* hud, UFunction*, void*) {
 
     // ---- Closed: a quiet status toast, top-left, in the game's notification style.
     if (!g_open) {
-        if (st == steam::kStateIdle) return;
-        const std::string msg = Prettify(steam::StatusText());
+        // [R13-VERSION] a partner on another co-op version is ignored; say so even on
+        // the LAN path, where the Steam state stays idle.
+        const std::string verWhy = net::VersionMismatch();
+        if (st == steam::kStateIdle && verWhy.empty()) return;
+        const std::string msg = verWhy.empty() ? Prettify(steam::StatusText()) : verWhy;
         const float x = ui.P(28), y = ui.P(26), h = ui.P(48);
         const float tw = ui.Width(msg, kCrimson, 24);
         const float headW = ui.Width("CO-OP", kTrajanBold, 21);
@@ -660,7 +663,8 @@ void OnDrawHUD(UObject* hud, UFunction*, void*) {
 
     // Status, then transient feedback (italic, like the game's flavour text).
     {
-        const std::string msg = Prettify(steam::StatusText());
+        const std::string verWhy = net::VersionMismatch();
+        const std::string msg = verWhy.empty() ? Prettify(steam::StatusText()) : verWhy;
         const float tw = ui.Width(msg, kCrimsonItalic, 24);
         ui.Diamond(mx - tw * 0.5f - ui.P(10), ry + ui.P(15), ui.P(4), stCol);
         ui.Text(msg, mx + ui.P(8), ry, kCrimsonItalic, 24, WithAlpha(stCol, 0.95f), 1);

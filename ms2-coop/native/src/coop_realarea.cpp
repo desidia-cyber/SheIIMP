@@ -155,7 +155,9 @@ void Sweep(const std::string& arg) {
         if (!net::Valid(a)) continue;
         ++actors;
         const std::string cls = ue::GetClassName(a);
-        if (!Matches(cls, pats)) continue;
+        // [R13-SWEEPNAME] a placed variant (BP_Cultist_HUB_Weirdo_C_UAID_...) can be an
+        // instance of a shared class (r13_s4: 0 hits by class): match the name too.
+        if (!Matches(cls, pats) && !Matches(ue::GetName(a), pats)) continue;
 
         bool seen = false;
         for (auto& c : counts) {
@@ -596,8 +598,8 @@ void Prop(const std::string& arg) {
             }
         }
         const bool ok = ue::Call(o, fn, p.data());
-        net::Log("areaprop: %s %s . %s(%s) call=%d", h->cls.c_str(), h->name.c_str(), f[2].c_str(),
-                 pdesc.c_str(), ok ? 1 : 0);
+        net::Log("areaprop: %s %s . %s(%s) call=%d ret=%d", h->cls.c_str(), h->name.c_str(), f[2].c_str(),
+                 pdesc.c_str(), ok ? 1 : 0, ok && p.Get<bool>("ReturnValue") ? 1 : 0);
         return;
     }
     std::string out;

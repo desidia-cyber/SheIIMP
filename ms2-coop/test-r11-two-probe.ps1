@@ -10,7 +10,16 @@ param(
     [string]$SaveFile = "C:\Users\ALVIBO\.t3\userdata\providers\antigravity\ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32\antigravity-acp\brain\8a67115d-3544-4299-8254-a5b1d045d5bd\scratch\saves\Savegame #5.sav",
     [int]$BootWait = 150,
     [int]$LanPort = 47811,
-    [string]$Tag = "r11_two"
+    [string]$Tag = "r11_two",
+    # [R13-SAVESLOT] -Slots: host plays WorldState_0, guest WorldState_1 (SAVESLOT.txt),
+    # each seeded from its own file.  -KeepTestSaves leaves the test saves and ledgers in
+    # place at the end; a later -Resume run boots from them (no seeding) and restores the
+    # owner saves from -OwnerBackup when it ends.
+    [string]$SaveFileB = "",
+    [switch]$Slots,
+    [switch]$KeepTestSaves,
+    [switch]$Resume,
+    [string]$OwnerBackup = ""
 )
 $ErrorActionPreference = 'Stop'
 
@@ -45,21 +54,30 @@ function Cmd([string]$coop, [string]$text, [int]$waitSec = 2) {
     [IO.File]::WriteAllText($tmp, $text + "`n")
     for ($try = 0; $try -lt 5; $try++) { try { Move-Item -LiteralPath $tmp -Destination $f -Force; break } catch { Start-Sleep -Milliseconds 150 } }
     $due = (Get-Date).AddSeconds(12)
-    while ((Get-Date) -lt $due) { if (-not (Test-Path -LiteralPath $f)) { break }; Start-Sleep -Milliseconds 200 }
+    # [IO.File]::Exists never throws: Test-Path raised "Access is denied" while the DLL
+    # was deleting the file (r12_world5) and the terminating error killed the run.
+    while ((Get-Date) -lt $due) { if (-not [IO.File]::Exists($f)) { break }; Start-Sleep -Milliseconds 200 }
     if ($waitSec -gt 0) { Start-Sleep $waitSec }
 }
 function Prep-Coop([string]$coop, [string]$id, [string]$role) {
     New-Item -ItemType Directory -Force -Path $coop | Out-Null
-    foreach ($pat in 'out_*.txt', 'peer_*.txt', 'ws_ledger_*.txt') { Get-ChildItem $coop -Filter $pat -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue }
+    $pats = if ($Resume) { @('out_*.txt', 'peer_*.txt') } else { @('out_*.txt', 'peer_*.txt', 'ws_ledger_*.txt') }
+    foreach ($pat in $pats) { Get-ChildItem $coop -Filter $pat -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue }
     foreach ($f in 'probe.log', 'sync.txt', 'cmd.txt') { Remove-Item (Join-Path $coop $f) -Force -ErrorAction SilentlyContinue }
     [IO.File]::WriteAllText((Join-Path $coop 'playerid.txt'), $id)
     [IO.File]::WriteAllText((Join-Path $coop 'role.txt'), $role)
     [IO.File]::WriteAllText((Join-Path $coop 'AUTO_CONTINUE.txt'), "1")
+    $slotFile = Join-Path $coop 'SAVESLOT.txt'
+    if ($Slots) { [IO.File]::WriteAllText($slotFile, $(if ($role -eq 'host') { '0' } else { '1' })) }
+    else { Remove-Item $slotFile -Force -ErrorAction SilentlyContinue }
 }
 function Start-Client([string]$gameDir) {
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = Join-Path $gameDir 'MortalShell2\Binaries\Win64\MortalShell2-Win64-Shipping.exe'
-    $psi.Arguments = "MortalShell2 -windowed -ResX=1024 -ResY=576 -nosound -nosplash -nocrashreport $env:MS2_EXTRA_ARGS"
+    # MS2_SOUND=1 keeps the audio device (some engine paths, e.g. cinematic sound
+    # cues, behave differently under -nosound).
+    $snd = if ($env:MS2_SOUND -eq '1') { '' } else { '-nosound' }
+    $psi.Arguments = "MortalShell2 -windowed -ResX=1024 -ResY=576 $snd -nosplash -nocrashreport $env:MS2_EXTRA_ARGS"
     $psi.WorkingDirectory = $gameDir; $psi.UseShellExecute = $true
     return [System.Diagnostics.Process]::Start($psi)
 }
@@ -120,11 +138,18 @@ $seeded = $false; $hadWs = $false
 try {
     Write-Host "Output dir: $outDir"
     Stop-All
-    New-Item -ItemType Directory -Force -Path $backupDir | Out-Null
-    if (Test-Path $saveDir) { Copy-Item (Join-Path $saveDir '*') $backupDir -Recurse -Force }
-    $hadWs = Test-Path (Join-Path $saveDir 'WorldState_0.sav')
-    Copy-Item $SaveFile (Join-Path $saveDir 'WorldState_0.sav') -Force; $seeded = $true
-    Write-Host "Saves backed up to $backupDir; seeded test save"
+    if ($Resume) {
+        if (-not $OwnerBackup -or -not (Test-Path $OwnerBackup)) { throw "-Resume needs -OwnerBackup <dir> from the first run" }
+        $backupDir = $OwnerBackup; $seeded = $true; $hadWs = $true
+        Write-Host "Resume: booting from the kept test saves; owner saves in $backupDir"
+    } else {
+        New-Item -ItemType Directory -Force -Path $backupDir | Out-Null
+        if (Test-Path $saveDir) { Copy-Item (Join-Path $saveDir '*') $backupDir -Recurse -Force }
+        $hadWs = Test-Path (Join-Path $saveDir 'WorldState_0.sav')
+        Copy-Item $SaveFile (Join-Path $saveDir 'WorldState_0.sav') -Force; $seeded = $true
+        if ($Slots) { Copy-Item $(if ($SaveFileB) { $SaveFileB } else { $SaveFile }) (Join-Path $saveDir 'WorldState_1.sav') -Force }
+        Write-Host "Saves backed up to $backupDir; seeded test save"
+    }
 
     Prep-Coop $coopA 'A' 'host'
     Prep-Coop $coopB 'B' 'guest'
@@ -181,8 +206,17 @@ try {
     Stop-All
     Remove-Item (Join-Path $coopA 'AUTO_CONTINUE.txt') -Force -ErrorAction SilentlyContinue
     Remove-Item (Join-Path $coopB 'AUTO_CONTINUE.txt') -Force -ErrorAction SilentlyContinue
+    if ($seeded -and $KeepTestSaves) {
+        Write-Host "KEPT test saves + ledgers; owner saves are in $backupDir (pass -Resume -OwnerBackup `"$backupDir`")"
+        $seeded = $false
+    }
+    Remove-Item (Join-Path $coopA 'SAVESLOT.txt') -Force -ErrorAction SilentlyContinue
+    Remove-Item (Join-Path $coopB 'SAVESLOT.txt') -Force -ErrorAction SilentlyContinue
     if ($seeded) {
-        if (-not $hadWs) { Remove-Item (Join-Path $saveDir 'WorldState_0.sav') -Force -ErrorAction SilentlyContinue }
+        # every save file the owner never had goes away (test slots, SpartaLastGood_<n>,
+        # .bak copies); the rest is overwritten from the backup
+        Get-ChildItem $saveDir -File -ErrorAction SilentlyContinue | Where-Object { -not (Test-Path (Join-Path $backupDir $_.Name)) } |
+            ForEach-Object { Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue }
         Copy-Item (Join-Path $backupDir '*') $saveDir -Recurse -Force
         Write-Host "Restored owner saves from $backupDir"
     }

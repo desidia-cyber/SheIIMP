@@ -308,6 +308,7 @@ std::unordered_map<int, PeerCloneMirror> g_peerClones;
 int g_projTx = 0, g_projRx = 0;
 int g_grabTx = 0, g_grabRx = 0;
 int g_vfxTx  = 0, g_vfxRx  = 0;
+int g_vfxCalls = 0;   // SpawnSystemAttached calls seen by the hook, filtered or not
 int g_xformTx = 0, g_xformRx = 0;
 int g_cloneTx = 0, g_cloneRx = 0, g_cloneAnimRx = 0;
 int g_luteTx = 0, g_luteRx = 0;
@@ -399,6 +400,46 @@ UObject* ActorForKey(const std::string& key) {
             if (sp.tail == spTail && Live(sp.obj)) {
                 UObject* e = nullptr;
                 if (ue::Get<UObject*>(sp.obj, "SpawnedEnemy", e) && Live(e)) return e;
+            }
+        }
+    }
+    // [R12-GRABALIAS] any other alias (e.g. RIGBOSS_<cls> for a rig-spawned boss):
+    // reverse spawnAlias[local tail] == key over the actors we tick.
+    for (const NamedActor& na : state().local.tickTails) {
+        if (!Live(na.obj)) continue;
+        const std::string* a = state().combat.spawnAlias.Find(na.tail);
+        if (a && *a == key) return na.obj;
+    }
+    // [R12-GRABCLASS] a boss (or any actor) both clients spawned on their own has a
+    // different numeric tail on each side (BP_BigBottle_Ghost_C_2147455408_2147455409
+    // here vs ..._2147462235_... there) and no alias.  Strip the two numeric suffixes
+    // to the class and take the nearest live actor of that class to the peer's puppet
+    // (the grab instigator stands next to it).  Kill switch: GRABCLASS_OFF.txt.
+    if (key[0] != '@' && !net::FileExists("GRABCLASS_OFF.txt")) {
+        std::string cls = key;
+        for (int i = 0; i < 2; ++i) {
+            const size_t us = cls.rfind('_');
+            if (us == std::string::npos || us + 1 >= cls.size() ||
+                cls.find_first_not_of("0123456789", us + 1) != std::string::npos) { cls.clear(); break; }
+            cls.resize(us);
+        }
+        if (cls.size() > 2 && cls.compare(cls.size() - 2, 2, "_C") == 0) {
+            UObject* near = puppet::Actor();
+            const coop::Vec3 at = net::Loc(Live(near) ? near : net::Pawn());
+            UObject* best = nullptr;
+            double bestD = 6000.0;
+            for (const NamedActor& na : state().local.tickTails) {
+                if (!Live(na.obj) || ue::GetClassName(na.obj) != cls) continue;
+                const double d = coop::Dist(at, net::Loc(na.obj));
+                if (d < bestD) { bestD = d; best = na.obj; }
+            }
+            if (best) {
+                static std::unordered_set<std::string> logged;
+                if (logged.insert(key).second) {
+                    net::Log("fx_grabs: %s matched by class %s -> %s (d=%.0f)", key.c_str(),
+                             cls.c_str(), net::Tail(best).c_str(), bestD);
+                }
+                return best;
             }
         }
     }
@@ -632,8 +673,122 @@ void OnPlayerExecutionActivate(UObject* self, UFunction*, void*) {
     }
 }
 
-// HookPost on NiagaraFunctionLibrary.SpawnSystemAttached
+// [R12-VFXNATIVE] Blueprints reach NiagaraFunctionLibrary.SpawnSystemAttached through
+// the script VM, which calls the UFunction's native entry point directly -- never
+// ProcessEvent -- so the ProcessEvent HookPost below saw 0 calls in every rig run
+// (vfx calls:0, r12_world5b).  Wrap the entry point itself (UFunction+0xD8): call
+// the original, then read the attach from the component it RETURNED (Asset,
+// AttachParent, AttachSocketName -- all reflected on the component), so the params
+// on the script stack are never touched.  VFXNATIVE_OFF.txt disables the wrap.
+void QueueVfxFromComponent(UObject* nc);
+using ExecThunk = void (*)(UObject* ctx, void* stack, void* result);
+ExecThunk g_origSsaThunk = nullptr;
+bool g_ssaThunkInstalled = false;
+constexpr uint32_t kOffFuncExec = 0xD8;   // UFunction::Func (matches ms2_ue.cpp)
+
+int PostSsaGuarded(void* result) {
+    __try {
+        UObject* nc = nullptr;
+        if (result) nc = *reinterpret_cast<UObject**>(result);
+        QueueVfxFromComponent(nc);
+        return 0;
+    } __except (1) {
+        return 1;
+    }
+}
+
+void SsaThunk(UObject* ctx, void* stack, void* result) {
+    g_origSsaThunk(ctx, stack, result);
+    ++g_vfxCalls;
+    static int faults = 0;
+    if (PostSsaGuarded(result) != 0 && faults < 5) {
+        ++faults;
+        net::Log("fx_grabs: WARN SpawnSystemAttached post-read faulted (swallowed, #%d)", faults);
+    }
+}
+
+bool InstallSsaThunk() {
+    if (g_ssaThunkInstalled) return true;
+    if (net::FileExists("VFXNATIVE_OFF.txt")) return false;
+    ue::UClass* lib = ue::FindClass("NiagaraFunctionLibrary");
+    UObject* cdo = lib ? ue::GetCDO(lib) : nullptr;
+    UFunction* fn = Live(cdo) ? ue::FindFunction(cdo, "SpawnSystemAttached") : nullptr;
+    if (!fn) return false;
+    ExecThunk* slot = reinterpret_cast<ExecThunk*>(reinterpret_cast<uint8_t*>(fn) + kOffFuncExec);
+    ExecThunk cur = nullptr;
+    if (!ue::ReadMem(slot, &cur, sizeof(cur)) || !cur) return false;
+    // sanity: the entry point must live in the game's code, not in a heap or in us
+    uintptr_t rva = 0;
+    if (!ue::InGameText(reinterpret_cast<const void*>(cur), &rva)) {
+        net::Log("fx_grabs: SpawnSystemAttached entry %p is outside the game code -- not wrapped",
+                 reinterpret_cast<const void*>(cur));
+        g_ssaThunkInstalled = true;   // do not retry every tick
+        return false;
+    }
+    g_origSsaThunk = cur;
+    ExecThunk mine = &SsaThunk;
+    *slot = mine;
+    g_ssaThunkInstalled = true;
+    net::Log("fx_grabs: wrapped NiagaraFunctionLibrary.SpawnSystemAttached native entry (exe+0x%llx)",
+             (unsigned long long)rva);
+    return true;
+}
+
+void QueueVfxFromComponent(UObject* nc) {
+    if (tl_replaying || !state().toggles.fxGrabs || !state().peer.present || !Live(nc)) return;
+    static double lastVfx = 0.0;
+    const double now = Mono();
+    if (now - lastVfx < 0.08) return;   // cap at ~12 Hz
+    UObject* sys = nullptr;
+    UObject* comp = nullptr;
+    if (!ue::Get<UObject*>(nc, "Asset", sys) || !Live(sys)) return;
+    if (!ue::Get<UObject*>(nc, "AttachParent", comp) || !Live(comp)) return;
+
+    UObject* pawn = net::Pawn();
+    UObject* outer = ue::GetOuter(comp);
+    bool ownedByPawn = (outer == pawn);
+    if (!ownedByPawn && Live(outer) && Live(pawn)) {
+        UObject* holder = nullptr;
+        if (ue::Get<UObject*>(outer, "HoldingCharacter", holder) && holder == pawn) {
+            ownedByPawn = true;
+        } else if (IsOwnedByLocalPawn(outer, pawn)) {
+            ownedByPawn = true;
+        }
+    }
+    if (!ownedByPawn) return;
+
+    std::string spath = StripClassPrefix(ue::GetFullName(sys));
+    if (spath.size() < 8) return;
+    ue::FName sockFn{};
+    std::string sock;
+    if (ue::Get<ue::FName>(nc, "AttachSocketName", sockFn) && sockFn.ComparisonIndex) {
+        sock = ue::ToString(sockFn);
+        if (sock == "None") sock.clear();
+    }
+    OutVfx v;
+    v.seq = g_nextVfxSeq++;
+    v.sysPath = spath;
+    v.attachKey = "@peer";
+    v.sock = sock;
+    const Vec3 loc = net::Loc(pawn);
+    v.x = loc.X; v.y = loc.Y; v.z = loc.Z;
+    v.at = now;
+    static int logged = 0;
+    if (logged < 8) {
+        ++logged;
+        net::Log("fx_grabs: vfx #%d %s on %s socket=%s (sent)", v.seq, spath.c_str(),
+                 ue::GetName(comp).c_str(), sock.empty() ? "-" : sock.c_str());
+    }
+    g_vfxQ.push_back(std::move(v));
+    while (g_vfxQ.size() > 8) g_vfxQ.pop_front();
+    lastVfx = now;
+    ++g_vfxTx;
+}
+
+// HookPost on NiagaraFunctionLibrary.SpawnSystemAttached (ProcessEvent path only; kept
+// as the fallback when the native wrap is off)
 void OnSpawnSystemAttached(UObject*, UFunction* fn, void* parms) {
+    ++g_vfxCalls;   // every call the hook sees, before any filter (diagnostic)
     if (tl_replaying || !state().toggles.fxGrabs || !state().peer.present || !fn || !parms) return;
     static double lastVfx = 0.0;
     const double now = Mono();
@@ -1252,7 +1407,12 @@ void LockActorForPairedAnim(UObject* enemy, double durSecs) {
 void ReplayGrab(const OutGrab& g) {
     UObject* inst = ActorForKey(g.instKey);
     UObject* part = ActorForKey(g.partKey);
-    if (!Live(inst) || !Live(part)) return;
+    if (!Live(inst) || !Live(part)) {
+        net::Log("fx_grabs: finisher/grab #%d DROPPED -- inst=%s (%s) part=%s (%s) not found here",
+                 g.seq, g.instKey.c_str(), Live(inst) ? "ok" : "missing", g.partKey.c_str(),
+                 Live(part) ? "ok" : "missing");
+        return;
+    }
     UObject* iMon = !g.instMontage.empty() ? net::Find(g.instMontage, true) : nullptr;
     UObject* pMon = !g.partMontage.empty() ? net::Find(g.partMontage, true) : nullptr;
 
@@ -2003,7 +2163,9 @@ void ApplyPeerFpDungeon(int seq, const std::string& tail) {
 }
 
 void ReplayVfx(const OutVfx& v) {
-    UObject* sys = net::Find(v.sysPath, false);
+    // [R12-VFXLOAD] request the load: r12_world6 dropped the peer's riposte blood
+    // ("asset not loaded yet") because this client had never used that system.
+    UObject* sys = net::Find(v.sysPath, true);
     UObject* attachActor = ActorForKey(v.attachKey);
     if (!Live(sys) || !Live(attachActor)) return;
     UObject* mesh = (attachActor == puppet::Actor()) ? puppet::Mesh() : nullptr;
@@ -2212,7 +2374,10 @@ void Tick2() {
     if (!state().toggles.fxGrabs) return;
     if (!g_hooksInstalled) {
         bool a = ue::HookPost("BPFL_Utility_C.TriggerPairedAnimation", &OnTriggerPairedAnimation);
-        bool b = ue::HookPost("NiagaraFunctionLibrary.SpawnSystemAttached", &OnSpawnSystemAttached);
+        // [R12-VFXNATIVE] the native wrap replaces the ProcessEvent hook (both would
+        // count a ProcessEvent-made call twice); the hook stays as the fallback.
+        bool b = InstallSsaThunk();
+        if (!b) b = ue::HookPost("NiagaraFunctionLibrary.SpawnSystemAttached", &OnSpawnSystemAttached);
         if (a || b) {
             g_hooksInstalled = true;
             net::Log("fx_grabs: hooks installed (paired=%d niagara=%d)", a ? 1 : 0, b ? 1 : 0);
@@ -3114,9 +3279,9 @@ bool OnCommand(const std::string& cmd, const std::string& rest) {
 }
 
 std::string Status() {
-    return net::Fmt("fx=%s prj:%d/%d grb:%d/%d vfx:%d/%d xform:%d/%d cln:%d/%d lute:%d/%d pm:%d/%d(v:%d) srot:%d/%d\n",
+    return net::Fmt("fx=%s prj:%d/%d grb:%d/%d vfx:%d/%d(calls:%d) xform:%d/%d cln:%d/%d lute:%d/%d pm:%d/%d(v:%d) srot:%d/%d\n",
                     state().toggles.fxGrabs ? "on" : "off",
-                    g_projTx, g_projRx, g_grabTx, g_grabRx, g_vfxTx, g_vfxRx,
+                    g_projTx, g_projRx, g_grabTx, g_grabRx, g_vfxTx, g_vfxRx, g_vfxCalls,
                     g_xformTx, g_xformRx, g_cloneTx, g_cloneRx,
                     g_luteTx, g_luteRx, g_photoTx, g_photoRx, g_photoVeto,
                     g_srotTx, g_srotRx);

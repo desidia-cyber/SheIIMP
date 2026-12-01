@@ -156,6 +156,7 @@ UClass*  GetClass(UObject* o);
 // error C3861, not a warning.
 // ---------------------------------------------------------------------------
 bool ReadMem(const void* src, void* dst, size_t n);
+bool InGameText(const void* p, uintptr_t* rva);   // inside the exe .text?
 bool WriteMem(void* dst, const void* src, size_t n);
 bool PlausiblePtr(const void* p);
 

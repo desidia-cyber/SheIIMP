@@ -882,12 +882,15 @@ bool ApplyRemoteHit(const OutHit& h) {
         if (off < 0) off = net::FileExists("BOSSDMG_OFF.txt") ? 1 : 0;
         if (!off) {
             const double next = combat::DamageRaw(target, h.dmg);
-            if (next > 0.01) boss::CheckPhaseAfterDamage(target);   // [R10-BOSSFIGHT]
+            if (next > 0.0001) boss::CheckPhaseAfterDamage(target);   // [R10-BOSSFIGHT]
             static int logs = 0;
             if (logs++ < 30)
                 net::Log("hithook: [R10-BOSSDMG] peer hit seq=%d on boss %s dmg=%.1f -> hp %.4f",
                          h.seq, h.targetKey.c_str(), h.dmg, next);
-            if (next >= 0.0 && next <= 0.01) {
+            // [R12-DEADHP] a boss at 1% is alive; only ~0 health is a kill (DEADHP_OFF.txt: 0.01)
+            static int dhOff = -1;
+            if (dhOff < 0) dhOff = net::FileExists("DEADHP_OFF.txt") ? 1 : 0;
+            if (next >= 0.0 && next <= (dhOff ? 0.01 : 0.0001)) {
                 const bool dk = combat::StartDeath(target);
                 net::Log("hithook: [R10-BOSSDMG] the peer's hit killed boss %s: startDeath ok=%d",
                          h.targetKey.c_str(), dk ? 1 : 0);

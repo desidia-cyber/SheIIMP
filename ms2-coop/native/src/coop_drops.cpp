@@ -42,6 +42,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -654,6 +655,166 @@ bool TraceOn();
 void DrainTrace();
 
 // ===========================================================================
+// [R12-BOSSLOOT] a boss's reward is not the death ability's roll
+// ===========================================================================
+// Measured (r12_arena3, Lady of the Woods): the host's real killing blow put
+// 11321 gloom straight into its wallet, the drops lane stayed at rolled:0 sent:0,
+// and the guest got nothing -- a boss pays out through its own flow, not through
+// GA_DeathBase_C, and its death never reaches the StartDeath hook above.
+// So: while a boss is alive here, remember the wallet; when it dies, the gloom the
+// wallet gains in the next kBossLootWindow seconds is the reward.  The HOST sends
+// it as an ordinary drop event (no second grant here: the game already paid us);
+// the guest only records its own reward, and does not take the host's copy when
+// its own game already paid it for the same fight (a guest killing blow).
+// Kill switch BOSSLOOT_OFF.txt.
+namespace {
+constexpr double kBossLootWindow = 12.0;
+struct BossWatch {
+    std::string key;
+    bool dead = false;
+    int baseline = -1;       // wallet gloom at the last sample the boss was alive
+    double diedAt = 0.0;
+    bool done = false;
+};
+std::vector<BossWatch> g_bossWatch;
+double g_bossScanAt = 0.0;
+double g_localBossRewardAt = -1.0e9;
+double g_peerBossRewardAt = -1.0e9;    // [R12-BOSSLOOT2] we granted the partner's boss reward
+
+bool BossLootOff() {
+    static int v = -1;
+    if (v < 0) v = net::FileExists("BOSSLOOT_OFF.txt") ? 1 : 0;
+    return v != 0;
+}
+bool AmHost() { return state().local.role != "guest"; }
+
+// [R13-BOSSDUP2] r13_aggro: the host was paid twice (65543 for a 29993 boss).  The
+// host's own roll reached the guest; the guest's watcher took that wallet rise for
+// its own game's payout and sent it back as bossreward|<the GUEST's copy>, whose
+// name differs from the host's copy (runtime spawn), so the per-actor dedup let it
+// through.  Two fixes, one kill switch (BOSSDUP_OFF.txt):
+//  * a grant from the partner's roll lifts the baseline of every boss watch still
+//    waiting for its reward, so the watcher only ever sees the game's own payout;
+//  * a boss pays once per CLASS per 60 s on this side, counting our own roll too.
+std::map<std::string, double> g_bossClassPaidAt;
+
+std::string ClassOfKey(std::string k) {
+    if (k.rfind("bossreward|", 0) == 0) k.erase(0, 11);
+    if (k.rfind("SP_", 0) == 0) return std::string();
+    for (int i = 0; i < 2; ++i) {           // "<Class>_<n>_<n>" -> "<Class>"
+        const std::size_t u = k.find_last_of('_');
+        if (u == std::string::npos || u + 1 >= k.size()) break;
+        if (k.find_first_not_of("0123456789", u + 1) != std::string::npos) break;
+        k.erase(u);
+    }
+    return k;
+}
+
+bool IsLocalBossClass(const std::string& cls) {
+    if (cls.empty()) return false;
+    for (const BossWatch& w : g_bossWatch)
+        if (ClassOfKey(w.key) == cls) return true;
+    return false;
+}
+
+void LiftBossBaselines(int gloom) {
+    if (gloom <= 0 || net::FileExists("BOSSDUP_OFF.txt")) return;
+    for (BossWatch& w : g_bossWatch) {
+        if (!w.dead || w.done || w.baseline < 0) continue;
+        w.baseline += gloom;
+        net::Log("drops: [R13-BOSSDUP2] boss %s: +%d from the partner's roll is not our payout "
+                 "(baseline -> %d)", w.key.c_str(), gloom, w.baseline);
+    }
+}
+
+// true = this boss class was already paid here within 60 s (skip); records it otherwise
+bool BossClassPaid(const std::string& key, const char* what) {
+    if (net::FileExists("BOSSDUP_OFF.txt")) return false;
+    const std::string cls = ClassOfKey(key);
+    if (!IsLocalBossClass(cls)) return false;
+    const double now = net::Now();
+    auto it = g_bossClassPaidAt.find(cls);
+    if (it != g_bossClassPaidAt.end() && now - it->second < 60.0) {
+        net::Log("drops: [R13-BOSSDUP2] %s %s skipped -- boss class %s was already paid here %.0fs ago",
+                 what, key.c_str(), cls.c_str(), now - it->second);
+        return true;
+    }
+    g_bossClassPaidAt[cls] = now;
+    return false;
+}
+
+void BossLootTick() {
+    if (!On() || BossLootOff()) return;
+    const double now = net::Now();
+    if (now < g_bossScanAt) return;
+    g_bossScanAt = now + 0.5;
+    const int wallet = state().money.gloomNow;
+
+    for (UObject* comp : ue::FindAllOf("BPC_BossAI_C")) {
+        if (!Live(comp)) continue;
+        UObject* boss = ue::GetOuter(comp);
+        if (!Live(boss)) continue;
+        const std::string key = KeyOf(boss);
+        if (key.empty()) continue;
+        bool dead = false;
+        const double hp = combat::HealthNorm(boss, &dead);
+        dead = dead || hp <= 0.0;
+        BossWatch* w = nullptr;
+        for (BossWatch& b : g_bossWatch) if (b.key == key) { w = &b; break; }
+        if (!w) {
+            if (dead) continue;                 // first seen already dead: not our fight
+            if (g_bossWatch.size() >= 16) g_bossWatch.erase(g_bossWatch.begin());
+            g_bossWatch.push_back(BossWatch{key});
+            w = &g_bossWatch.back();
+        }
+        if (!w->dead && !dead) {
+            w->baseline = wallet;               // alive: the reward is not in yet
+        } else if (!w->dead && dead) {
+            w->dead = true;
+            w->diedAt = now;
+            net::Log("drops: [R12-BOSSLOOT] boss %s died here (wallet gloom %d before) -- watching %.0fs "
+                     "for its reward", key.c_str(), w->baseline, kBossLootWindow);
+        }
+    }
+    for (BossWatch& w : g_bossWatch) {
+        if (!w.dead || w.done || w.baseline < 0 || wallet < 0) continue;
+        const int delta = wallet - w.baseline;
+        if (delta > 0 && now - w.diedAt >= 1.0) {   // let the payout settle one sample
+            w.done = true;
+            g_localBossRewardAt = now;
+            // [R12-BOSSLOOT2] whoever's game paid sends (r12_verify2: a guest killing blow
+            // paid only the guest, and the host got nothing).  A delta that is our own grant
+            // of the partner's reward is never sent back.  Kill switch BOSSLOOT2_OFF.txt
+            // (host-only sending, as before).
+            const bool fromPeerGrant = now - g_peerBossRewardAt < 30.0;
+            const bool send = !fromPeerGrant && (AmHost() || !net::FileExists("BOSSLOOT2_OFF.txt"));
+            if (send) {
+                DropsState& d = D();
+                d.outSeq += 1;
+                DropEvent e;
+                e.seq = d.outSeq;
+                e.key = "bossreward|" + w.key;
+                e.gloom = delta;
+                e.born = now;
+                d.rolled += 1;
+                d.out.push_back(e);
+                if (d.out.size() > kMaxOutEvents) d.out.erase(d.out.begin());
+                net::Log("drops: [R12-BOSSLOOT] boss %s paid %d gloom here -- sent to the partner",
+                         w.key.c_str(), delta);
+            } else {
+                net::Log("drops: [R12-BOSSLOOT] boss %s: wallet +%d here (%s) -- not sent",
+                         w.key.c_str(), delta, fromPeerGrant ? "our grant of the partner's reward" : "guest");
+            }
+        } else if (now - w.diedAt > kBossLootWindow) {
+            w.done = true;
+            net::Log("drops: [R12-BOSSLOOT] boss %s: no reward seen here in %.0fs", w.key.c_str(),
+                     kBossLootWindow);
+        }
+    }
+}
+}  // namespace
+
+// ===========================================================================
 // the tick
 // ===========================================================================
 void Tick2() {
@@ -696,6 +857,8 @@ void Tick2() {
             }
         }
     }
+
+    BossLootTick();   // [R12-BOSSLOOT]
 
     // 2. expire the veto table and the retransmit window.
     const double now = net::Now();
@@ -881,13 +1044,46 @@ void OnPeerLine(const std::string& line) {
         }
         if (seq != 0) d.lastPeerSeq = seq;
         if (gold <= 0 && gloom <= 0 && items.empty()) continue;
+        // [R12-BOSSLOOT] our own game already paid this fight's boss reward
+        if (key.rfind("bossreward|", 0) == 0 && net::Now() - g_localBossRewardAt < 30.0) {
+            net::Log("drops: [R12-BOSSLOOT] peer boss reward %d for %s skipped -- this side was "
+                     "paid by its own game", gloom, key.c_str());
+            continue;
+        }
+
+        // [R13-BOSSDUP] r13_b4: one boss kill reached the guest twice -- once as the
+        // host's death-data roll (key = the boss actor) and once as its [R12-BOSSLOOT]
+        // wallet delta (key = "bossreward|" + the same actor): +59986 for a 29993 boss.
+        // One actor pays once: a second grant for the same actor within 60 s is skipped.
+        // Kill switch BOSSDUP_OFF.txt.
+        {
+            static std::map<std::string, double> s_paidAt;
+            std::string base = key;
+            if (base.rfind("bossreward|", 0) == 0) base.erase(0, 11);
+            const double tnow = net::Now();
+            for (auto it = s_paidAt.begin(); it != s_paidAt.end();) {
+                if (tnow - it->second > 60.0) it = s_paidAt.erase(it);
+                else ++it;
+            }
+            if (!base.empty() && !net::FileExists("BOSSDUP_OFF.txt")) {
+                if (s_paidAt.count(base)) {
+                    net::Log("drops: [R13-BOSSDUP] %s (seq %lld) skipped -- %s was already paid "
+                             "%.0fs ago", key.c_str(), seq, base.c_str(), tnow - s_paidAt[base]);
+                    continue;
+                }
+                s_paidAt[base] = tnow;
+            }
+        }
 
         // The wallet before, so the verdict can compare what the GAME says our
         // balance did against what the peer says it rolled.  A counter that only
         // we increment would be a log-only claim; this is the game's own getter.
+        if (BossClassPaid(key, "peer grant")) continue;   // [R13-BOSSDUP2]
         const Wallet before = ReadWallet(nullptr, nullptr);
         int gotGold = 0, gotGloom = 0, gotItems = 0;
         GrantCurrency(gold, gloom, &gotGold, &gotGloom);
+        LiftBossBaselines(gotGloom);                       // [R13-BOSSDUP2]
+        if (key.rfind("bossreward|", 0) == 0 && gotGloom > 0) g_peerBossRewardAt = net::Now();
         for (const DropItem& it : items) {
             UObject* def = ResolveItem(it.path);
             if (!def) {
@@ -1072,6 +1268,7 @@ bool RollFromData(const std::string& key, int gold, int gloom, float chance,
     // and no bag that could grant it later.
     int gotGold = 0, gotGloom = 0;
     GrantCurrency(g, gl, &gotGold, &gotGloom);
+    if (gotGloom > 0) BossClassPaid(key, "own roll");   // [R13-BOSSDUP2] records our payout
     // The item side of the same roll: the owner takes its own drops too, so the two
     // players stay symmetric (see GrantCurrency's comment).
     int gotItems = 0;
