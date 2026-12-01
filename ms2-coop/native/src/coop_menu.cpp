@@ -691,7 +691,7 @@ void OnDrawHUD(UObject* hud, UFunction*, void*) {
 }
 
 // Unhide WBP_MGT_MainScreen.WBP_NBMM_Coop ("CO-OP (EXPERIMENTAL)") on the title screen
-void UnhideTitleCoopButton() {
+[[maybe_unused]] void UnhideTitleCoopButton() {
     if (g_coopBtnShown) return;
     for (UObject* scr : ue::FindAllOf("WBP_MGT_MainScreen_C")) {
         if (!scr || !ue::IsValid(scr)) continue;
@@ -826,9 +826,9 @@ void Tick2() {
             g_hudHooked = true;
         }
     }
-    if (state().puppet.phase == Phase::Menu) {
-        UnhideTitleCoopButton();
-    }
+    // [R13-MENUFIX] Tick2 now runs before Sync (for the F9 HUD hook), which would
+    // make the game's own hidden "CO-OP (EXPERIMENTAL)" title button visible for
+    // the first time.  It is untested, so it stays hidden.
 }
 
 
@@ -837,6 +837,12 @@ void Reset() {
 }
 
 bool IsOpen() { return g_open; }
+
+void Toggle() {
+    g_open = !g_open;
+    g_editing = false;
+    net::Log("menu: F9 -> %s (HUD draws seen so far: %u)", g_open ? "open" : "closed", g_drawCount);
+}
 
 }  // namespace menu
 }  // namespace coop
