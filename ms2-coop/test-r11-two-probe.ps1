@@ -110,14 +110,36 @@ Add-Type -Namespace Win32 -Name PW2 -MemberDefinition @'
 public static extern bool PrintWindow(System.IntPtr hWnd, System.IntPtr hdcBlt, uint nFlags);
 [System.Runtime.InteropServices.DllImport("user32.dll")]
 public static extern bool GetWindowRect(System.IntPtr hWnd, out RECT lpRect);
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern bool IsWindowVisible(System.IntPtr hWnd);
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern uint GetWindowThreadProcessId(System.IntPtr hWnd, out uint lpdwProcessId);
+public delegate bool EnumWindowsProc(System.IntPtr hWnd, System.IntPtr lParam);
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, System.IntPtr lParam);
 [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
 public struct RECT { public int Left, Top, Right, Bottom; }
+public static System.IntPtr FindMainWindow(uint pid) {
+    System.IntPtr best = System.IntPtr.Zero;
+    int bestArea = 0;
+    EnumWindows((h, l) => {
+        uint p; GetWindowThreadProcessId(h, out p);
+        if (p != pid || !IsWindowVisible(h)) return true;
+        RECT r; if (!GetWindowRect(h, out r)) return true;
+        int area = (r.Right - r.Left) * (r.Bottom - r.Top);
+        if (area > bestArea) { bestArea = area; best = h; }
+        return true;
+    }, System.IntPtr.Zero);
+    return best;
+}
 '@
 Add-Type -AssemblyName System.Drawing
 # passive capture only (PrintWindow); no focus change, no input
 function Shot($proc, [string]$name) {
     try {
-        $proc.Refresh(); $h = [IntPtr]$proc.MainWindowHandle
+        $proc.Refresh()
+        $h = [Win32.PW2]::FindMainWindow([uint32]$proc.Id)
+        if ($h -eq [IntPtr]::Zero) { $h = [IntPtr]$proc.MainWindowHandle }
         if ($h -eq [IntPtr]::Zero) { return }
         $r = New-Object Win32.PW2+RECT; [Win32.PW2]::GetWindowRect($h, [ref]$r) | Out-Null
         $w = $r.Right - $r.Left; $ht = $r.Bottom - $r.Top

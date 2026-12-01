@@ -143,7 +143,7 @@ const WsKind kKinds[kKindCount] = {
     {"BPSO_FallingStatue_C", {"StatueFallen", nullptr, nullptr, nullptr}, false, false},
     {"BPSO_SlayerDungeonChalice_C", {"SealBroken", nullptr, nullptr, nullptr}, false, false},
     {"BPSO_TarGolemLevelScript_C", {"StoneSealClaimed", nullptr, nullptr, nullptr}, false, false},
-    {"BPSO_LandingArea_Boss_C", {"BeaconRisen", nullptr, nullptr, nullptr}, false, false},
+    {"BPSO_LandingArea_Boss_C", {"BeaconRisen?", nullptr, nullptr, nullptr}, false, false},
     {"BPSO_CinematicDLUpdate_C", {"CinematicFired", nullptr, nullptr, nullptr}, false, false},
     // [R5-WORLD] begin -- G1: classes the Lua never watched.  Appending them (never
     // inserting) keeps every existing kind index stable; the 2 Hz round-robin just
@@ -368,6 +368,23 @@ struct BoolRead {
     bool value = false;
 };
 
+bool ResolveBoolSlot(ue::UObject* o, const char* field, std::int32_t& off, std::int32_t& sz) {
+    off = ue::PropOffset(o, field);
+    if (off >= 0) {
+        sz = ue::PropSize(o, field);
+        return true;
+    }
+    // [R15-BOSSLIVE] BPSO_LandingArea_Boss_C's single Blueprint bool (BeaconRisen_ in Dumper-7 SDK,
+    // offset 0x00B8, size 1) has a punctuation FName; resolve by its verified SDK offset.
+    if (std::strcmp(field, "BeaconRisen?") == 0 &&
+        ue::GetClassName(o) == "BPSO_LandingArea_Boss_C") {
+        off = 0x00B8;
+        sz = 1;
+        return true;
+    }
+    return false;
+}
+
 BoolRead ReadBoolField(ue::UObject* o, const char* field) {
     BoolRead r;
     if (!field || !*field) {
@@ -375,12 +392,11 @@ BoolRead ReadBoolField(ue::UObject* o, const char* field) {
         return r;
     }
     if (!net::Valid(o)) return r;
-    const std::int32_t off = ue::PropOffset(o, field);
-    if (off < 0) {
+    std::int32_t off = -1, sz = 0;
+    if (!ResolveBoolSlot(o, field, off, sz)) {
         r.ok = true;  // missing -> nil -> false
         return r;
     }
-    const std::int32_t sz = ue::PropSize(o, field);
     unsigned char b = 0;
     if (!ue::ReadMem(reinterpret_cast<const unsigned char*>(o) + off, &b, 1)) return r;
     r.ok = true;
@@ -438,9 +454,11 @@ NumRead ReadNumberField(ue::UObject* o, const char* field) {
 bool WriteBoolField(ue::UObject* o, const char* field) {
     if (!field || !*field) return true;
     if (!net::Valid(o)) return false;
-    if (ue::PropOffset(o, field) < 0) return true;
-    if (ue::PropSize(o, field) != 1) return true;
-    return ue::Set<unsigned char>(o, field, static_cast<unsigned char>(1));
+    std::int32_t off = -1, sz = 0;
+    if (!ResolveBoolSlot(o, field, off, sz)) return true;
+    if (sz != 1) return true;
+    const unsigned char one = 1;
+    return ue::WriteMem(reinterpret_cast<unsigned char*>(o) + off, &one, 1);
 }
 
 // [R6-WORLD] write an explicit VALUE.  `WriteBoolField` above only ever sets true --
@@ -450,9 +468,11 @@ bool WriteBoolField(ue::UObject* o, const char* field) {
 bool WriteBoolValue(ue::UObject* o, const char* field, bool v) {
     if (!field || !*field) return true;
     if (!net::Valid(o)) return false;
-    if (ue::PropOffset(o, field) < 0) return true;
-    if (ue::PropSize(o, field) != 1) return true;
-    return ue::Set<unsigned char>(o, field, static_cast<unsigned char>(v ? 1 : 0));
+    std::int32_t off = -1, sz = 0;
+    if (!ResolveBoolSlot(o, field, off, sz)) return true;
+    if (sz != 1) return true;
+    const unsigned char b = v ? 1 : 0;
+    return ue::WriteMem(reinterpret_cast<unsigned char*>(o) + off, &b, 1);
 }
 
 bool WriteNumberField(ue::UObject* o, const char* field, std::int32_t v) {
@@ -1172,14 +1192,187 @@ void WsApplyOne(const std::string& key, const WsRow& e, int how) {
                     net::Log("ws gate live: %s.AlreadyDestroyed() ok=%d %s", ocls.c_str(), gOk ? 1 : 0, gErr.c_str());
                 }
             }
-            // [R10-PROGRESSION] Live FinalBossManager / CorruptionCore refresh
-            if (ok && how == 0 &&
-                (std::strcmp(kKinds[kind].cls, "BPSO_FC_FinalBossManager_C") == 0 ||
-                 std::strcmp(kKinds[kind].cls, "BPSO_FC_CorruptionCore_C") == 0)) {
-                for (ue::UObject* fbm : ue::FindAllOf("BP_LevelScript_FinalBossManager_C")) {
-                    if (!net::Valid(fbm)) continue;
-                    std::string fErr;
-                    CallNoArg(fbm, "SaveStateHandler", &fErr);
+            // [R10-PROGRESSION][R15-FINALBOSS][R15-BOSSLIVE] Live + catch-up visual/collision refresh
+            // for boss gates, tar-root barriers, boss beacons, cages, chalices, and arena managers.
+            if (ok && !net::FileExists("BOSSLIVE_OFF.txt")) {
+                const char* cls = kKinds[kind].cls;
+                auto timelineMoved = [](ue::UObject* actor, const char* tlProp) -> bool {
+                    ue::UObject* tl = nullptr;
+                    if (!ue::Get<ue::UObject*>(actor, tlProp, tl) || !net::Valid(tl)) return false;
+                    float pos = 0.0f;
+                    bool playing = false;
+                    if (ue::UFunction* gp = ue::FindFunction(tl, "GetPlaybackPosition")) {
+                        ue::Params pp(gp);
+                        if (ue::Call(tl, gp, pp.data())) pos = pp.Get<float>("ReturnValue");
+                    }
+                    if (ue::UFunction* ip = ue::FindFunction(tl, "IsPlaying")) {
+                        ue::Params pp(ip);
+                        if (ue::Call(tl, ip, pp.data())) playing = pp.Get<bool>("ReturnValue");
+                    }
+                    return playing || pos > 0.01f;
+                };
+
+                if (std::strcmp(cls, "BPSO_FC_FinalBossManager_C") == 0 ||
+                    std::strcmp(cls, "BPSO_FC_CorruptionCore_C") == 0 ||
+                    std::strcmp(cls, "BPSO_FC_TarRoots_C") == 0) {
+                    const bool isTarRoots = (std::strcmp(cls, "BPSO_FC_TarRoots_C") == 0);
+                    const bool isCore = (std::strcmp(cls, "BPSO_FC_CorruptionCore_C") == 0);
+                    const bool isAllCleared =
+                        (std::strcmp(cls, "BPSO_FC_FinalBossManager_C") == 0 &&
+                         std::strcmp(field, "AllCorruptionCoresClensed") == 0) ||
+                        (isTarRoots && std::strcmp(field, "CenterClensed") == 0);
+                    if (how == 0 && isCore && owner) {
+                        std::string cErr;
+                        const bool cOk = CallNoArg(owner, "TriggerClense", &cErr);
+                        net::Log("ws boss live: BP_FC_CorruptionCore_C.TriggerClense() ok=%d %s",
+                                 cOk ? 1 : 0, cErr.c_str());
+                    }
+                    if (isTarRoots) {
+                        for (ue::UObject* tr : ue::FindAllOf("BP_TarRoots_FC_C")) {
+                            if (!net::Valid(tr)) continue;
+                            ue::UObject* trSo = nullptr;
+                            ue::Get<ue::UObject*>(tr, "As_BPSO_FC_Tar_Roots", trSo);
+                            if (!net::Valid(trSo)) trSo = e.obj;
+                            if (ue::UFunction* fnTr = ue::FindFunction(tr, "CorruptionStateHandle_BeginPlay")) {
+                                ue::Params p(fnTr);
+                                p.Set<ue::UObject*>("NewParam", trSo);
+                                const bool trOk = ue::Call(tr, fnTr, p.data());
+                                net::Log("ws finalboss live: BP_TarRoots_FC_C.CorruptionStateHandle_BeginPlay(%s) ok=%d",
+                                         field, trOk ? 1 : 0);
+                            }
+                        }
+                    }
+                    for (ue::UObject* fbm : ue::FindAllOf("BP_LevelScript_FinalBossManager_C")) {
+                        if (!net::Valid(fbm)) continue;
+                        std::string fErr;
+                        CallNoArg(fbm, "SaveStateHandler", &fErr);
+                        if (isAllCleared) {
+                            std::string dErr;
+                            const bool dOk = CallNoArg(fbm, "DestroyAllCorruption", &dErr);
+                            net::Log("ws finalboss live: BP_LevelScript_FinalBossManager_C.DestroyAllCorruption() ok=%d %s",
+                                     dOk ? 1 : 0, dErr.c_str());
+                        }
+                    }
+                } else if (owner && std::strcmp(cls, "BPSO_BossGate_C") == 0 &&
+                           std::strcmp(field, "Unlocked") == 0) {
+                    // [R15-BOSSLIVE] Main boss entrance gates (BP_STH_Entrance_Gate_C):
+                    // update visuals/collision and clear corruption + tar gates without camera takeover.
+                    std::string bErr;
+                    const bool vOk = CallBoolArg(owner, "UpdateVisuals", "Unlocked", true);
+                    const bool cOk = CallBoolArg(owner, "UpdateCollisions", "Unlocked", true);
+                    const bool rOk = CallNoArg(owner, "ClearCorruption", &bErr);
+                    const bool tOk = CallNoArg(owner, "CleanseTarGates", &bErr);
+                    net::Log("ws boss live: BossGate(%s) vis=%d col=%d corr=%d tar=%d",
+                             ue::GetClassName(owner).c_str(), vOk ? 1 : 0, cOk ? 1 : 0,
+                             rOk ? 1 : 0, tOk ? 1 : 0);
+                } else if (owner && std::strcmp(cls, "BPSO_TarGate_C") == 0) {
+                    // [R15-BOSSLIVE] All 6 tar-root / boss-hall / boss-lock barriers share CleanseCorruptionActor().
+                    std::string bErr;
+                    const bool bOk = CallNoArg(owner, "CleanseCorruptionActor", &bErr);
+                    net::Log("ws boss live: %s.CleanseCorruptionActor(%s) ok=%d %s",
+                             ue::GetClassName(owner).c_str(), field, bOk ? 1 : 0, bErr.c_str());
+                } else if (owner && std::strcmp(cls, "BPSO_LandingArea_Boss_C") == 0 &&
+                           std::strcmp(field, "BeaconRisen?") == 0) {
+                    // [R15-BOSSLIVE] Post-boss arena beacon (BP_LandingArea_Boss_C):
+                    // raise it live if the local rise timeline hasn't already run.
+                    if (!timelineMoved(owner, "BeaconRiseSimpleAnim")) {
+                        std::string bErr;
+                        const bool rOk = CallNoArg(owner, "InitRisenBeacon", &bErr);
+                        const bool uOk = CallNoArg(owner, "UpdateState", &bErr);
+                        net::Log("ws boss live: BP_LandingArea_Boss_C InitRisenBeacon=%d UpdateState=%d",
+                                 rOk ? 1 : 0, uOk ? 1 : 0);
+                    }
+                } else if (owner && std::strcmp(cls, "BPSO_EvilStatue_C") == 0 &&
+                           std::strcmp(field, "Cleansed") == 0) {
+                    // [R15-BOSSLIVE] Corrupted Evil Statue wave arena (BP_EvilStatue_C).
+                    std::string bErr;
+                    const bool bOk = CallNoArg(owner, "CleansedBeginPlayCleanup", &bErr);
+                    net::Log("ws boss live: BP_EvilStatue_C.CleansedBeginPlayCleanup() ok=%d %s",
+                             bOk ? 1 : 0, bErr.c_str());
+                } else if (owner && std::strcmp(cls, "BPSO_GrishaCage_C") == 0 &&
+                           std::strcmp(field, "CageOpened") == 0) {
+                    // [R15-BOSSLIVE] Caged Grisha miniboss cage (BP_Grisha_Cage_01_WithLogic_C).
+                    bool locked = true;
+                    ue::Get<bool>(owner, "CageLocked", locked);
+                    if (locked) {
+                        std::string bErr;
+                        const bool bOk = CallNoArg(owner, "HandleCageOpen__Load_", &bErr);
+                        net::Log("ws boss live: BP_Grisha_Cage.HandleCageOpen__Load_() ok=%d %s",
+                                 bOk ? 1 : 0, bErr.c_str());
+                    }
+                } else if (owner && std::strcmp(cls, "BPSO_ShepherdSheepGate_C") == 0 &&
+                           std::strcmp(field, "GateOpened") == 0) {
+                    // [R15-BOSSLIVE] Shepherd boss arena wooden door (BP_WoodenSelfClosingDoor_C).
+                    if (!timelineMoved(owner, "DoorSimpleAnim")) {
+                        std::string bErr;
+                        const bool bOk = CallNoArg(owner, "StartDoorOpen", &bErr);
+                        net::Log("ws boss live: BP_WoodenSelfClosingDoor_C.StartDoorOpen() ok=%d %s",
+                                 bOk ? 1 : 0, bErr.c_str());
+                    }
+                } else if (owner && std::strcmp(cls, "BPSO_SlayerDungeonChalice_C") == 0 &&
+                           std::strcmp(field, "SealBroken") == 0) {
+                    // [R15-BOSSLIVE] Slayer Dungeon boss entrance chalice (BP_DamageStatue_C).
+                    std::string bErr;
+                    const bool cOk = CallNoArg(owner, "ClearChains", &bErr);
+                    const bool uOk = CallNoArg(owner, "UnlockChalice", &bErr);
+                    net::Log("ws boss live: BP_DamageStatue_C ClearChains=%d UnlockChalice=%d",
+                             cOk ? 1 : 0, uOk ? 1 : 0);
+                } else if (owner && std::strcmp(cls, "BPSO_EridrimUnlockManager_C") == 0 &&
+                           std::strcmp(field, "WardenDefeated") == 0) {
+                    // [R15-BOSSLIVE] Eredrim / Warden unlock arena (BP_Interactable_EredrimUnlockHandler_C).
+                    std::string bErr;
+                    const bool dOk = CallNoArg(owner, "UpdateDatalayers", &bErr);
+                    const bool sOk = CallNoArg(owner, "UpdateScene", &bErr);
+                    const bool xOk = CallNoArg(owner, "DestroyExtraActors", &bErr);
+                    net::Log("ws boss live: EredrimUnlockHandler dl=%d scene=%d clear=%d",
+                             dOk ? 1 : 0, sOk ? 1 : 0, xOk ? 1 : 0);
+                } else if (owner && std::strcmp(cls, "BPSO_HutchbackBossTrigger_C") == 0 &&
+                           std::strcmp(field, "HutchbackDefeated") == 0) {
+                    // [R15-BOSSLIVE] Hutchback miniboss floor/funnel trigger (BP_HutchbackBossTrigger_C).
+                    std::string bErr;
+                    const bool bOk = CallNoArg(owner, "RemoveGround", &bErr);
+                    net::Log("ws boss live: BP_HutchbackBossTrigger_C.RemoveGround() ok=%d %s",
+                             bOk ? 1 : 0, bErr.c_str());
+                } else if (owner && std::strcmp(cls, "BPSO_CinematicDLUpdate_C") == 0 &&
+                           std::strcmp(field, "CinematicFired") == 0) {
+                    // [R15-BOSSLIVE] Post-boss / cinematic DataLayer switcher (BP_LS_CinematicDLManager_C).
+                    std::string bErr;
+                    const bool bOk = CallNoArg(owner, "UpdateDatalayers", &bErr);
+                    net::Log("ws boss live: BP_LS_CinematicDLManager_C.UpdateDatalayers() ok=%d %s",
+                             bOk ? 1 : 0, bErr.c_str());
+                } else if (owner && std::strcmp(cls, "BPSO_PetrifiedCultistManager_C") == 0 &&
+                           std::strcmp(field, "Harros") == 0) {
+                    // [R15-BOSSLIVE] Petrified Cultist / Harros DataLayer switcher.
+                    std::string bErr;
+                    const bool bOk = CallNoArg(owner, "SwitchCultistDatalayers", &bErr);
+                    net::Log("ws boss live: BP_LS_PetrifiedCultistManager_C.SwitchCultistDatalayers() ok=%d %s",
+                             bOk ? 1 : 0, bErr.c_str());
+                } else if (owner && std::strcmp(cls, "BPSO_CloseAndOpenGate_C") == 0 &&
+                           std::strcmp(field, "CombatEncCompleted") == 0) {
+                    // [R15-BOSSLIVE] Combat encounter arena gate (BP_CloseAndOpenLeverGateByAttack_C -> GateToOpen).
+                    ue::UObject* gate = nullptr;
+                    if (ue::Get<ue::UObject*>(owner, "GateToOpen", gate) && net::Valid(gate)) {
+                        std::string bErr;
+                        const bool bOk = CallNoArg(gate, "OpenGateForcefully", &bErr);
+                        net::Log("ws boss live: CloseAndOpenGate.GateToOpen.OpenGateForcefully() ok=%d %s",
+                                 bOk ? 1 : 0, bErr.c_str());
+                    }
+                } else if (owner && std::strcmp(cls, "BPSO_Gate_C") == 0 &&
+                           std::strcmp(field, "GateOpened") == 0) {
+                    // [R15-BOSSLIVE] Blockout gate (BP_BlockoutGate_C).
+                    if (!timelineMoved(owner, "LiftSimpleAnimation")) {
+                        std::string bErr;
+                        const bool bOk = CallNoArg(owner, "MoveLiftUP", &bErr);
+                        net::Log("ws boss live: BP_BlockoutGate_C.MoveLiftUP() ok=%d %s",
+                                 bOk ? 1 : 0, bErr.c_str());
+                    }
+                } else if (owner && std::strcmp(cls, "BPSO_GenessaSensor_C") == 0 &&
+                           std::strcmp(field, "SensorClensed") == 0) {
+                    // [R15-BOSSLIVE] Genessa dungeon corrupted censer (BP_GenessaCorruptSenser_C).
+                    std::string bErr;
+                    const bool bOk = CallNoArg(owner, "DeactivateCenser", &bErr);
+                    net::Log("ws boss live: BP_GenessaCorruptSenser_C.DeactivateCenser() ok=%d %s",
+                             bOk ? 1 : 0, bErr.c_str());
                 }
             }
         }
