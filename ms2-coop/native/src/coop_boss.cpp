@@ -66,6 +66,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -96,7 +97,10 @@ constexpr std::size_t kBossEventMax = 8;
 // The retry budget for "the gate said no": the phase function refuses while the
 // local health percent is still above the threshold, and the health mirror lands
 // on its own 15 Hz schedule.  0.5 s x 12 = 6 s is comfortably longer than that.
-constexpr int kRetryMax = 12;
+// [R12-BOSS] 60 x 0.5 s: BigBottle's own gate stays shut for several seconds while
+// it is busy (rig r12_world1: the host's in-combat copy refused for the whole old
+// 6 s window, its idle copy on the guest took the same call at once).
+constexpr int kRetryMax = 60;
 constexpr double kRetryEvery = 0.5;
 
 // Phase numbers.  1 = the fight's first phase, 2/3 = the two triggered phases.
@@ -320,8 +324,31 @@ const char* PhaseFunction(int phase) {
     return (phase >= 3) ? "ShouldStartThirdPhase" : "ShouldStartSecondPhase";
 }
 
+// [R12-BOSSTEMP] The phase functions compare BPC_BossAI.TempBossHealthCalc -- a
+// cache the boss's own damage event writes -- not the live health.  SetHealthNorm
+// raises no damage event, so a copy that was already hit keeps the old cache above
+// the gate forever (rig r12_world2: BigBottle on the host, hp 0.48, cache 0.96, 60
+// refusals), while an un-hit copy (cache 0) passes.  Lower the cache to the same
+// side of the threshold, in the threshold's own units.  BOSSTEMP_OFF.txt disables.
+void SyncTempHealth(BossEntry* e, int phase) {
+    if (!e || !Valid(e->comp) || net::FileExists("BOSSTEMP_OFF.txt")) return;
+    double rawThr = 0.0;
+    double temp = 0.0;
+    if (!CompDouble(e->comp, (phase >= 3) ? "ThirdPhaseHealthPercent" : "SecondPhaseHealthPercent",
+                    &rawThr) || rawThr <= 0.0)
+        return;
+    if (!CompDouble(e->comp, "TempBossHealthCalc", &temp)) return;
+    if (temp <= rawThr) return;
+    const double scale = (rawThr > 1.5) ? 100.0 : 1.0;
+    const double target = std::max(0.0, rawThr - 0.02 * scale);
+    const bool ok = ue::Set<double>(e->comp, "TempBossHealthCalc", target);
+    net::Log("bossphase: %s TempBossHealthCalc %.3f -> %.3f under the phase-%d gate %.3f (%s)",
+             e->key.c_str(), temp, target, phase, rawThr, ok ? "ok" : "FAILED");
+}
+
 bool CallPhase(BossEntry* e, int phase) {
     if (!e || !Valid(e->comp)) return false;
+    SyncTempHealth(e, phase);
     if (!CallVoid(e->comp, PhaseFunction(phase))) {
         net::Log("WARN bossphase: %s has no %s function", e->key.c_str(), PhaseFunction(phase));
         return false;
@@ -546,6 +573,153 @@ void DiffAndPublish() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// [R13-BOSSAGGRO] the fight START.  r13_dup3 (screenshots): the host walked into
+// the Dwarf arena and got the boss bar + fight camera; the guest stood next to its
+// copy of the same boss with no bar at all.  The guest's copy is driven by the
+// enemy mirror, its own AI never perceives anybody, so `bIsAggroed` stays 0 and
+// the game never runs `StartFight()` there.  HP, phase and death were synced, the
+// fight state was not.
+//
+// Each side publishes `,"bfa":[["<tail>","<class>"],...]` -- the bosses ITS OWN
+// game aggroed (a copy we started for the peer is never listed back, so the two
+// cannot keep each other in a fight).  The receiver calls the game's own
+// `StartFight()` on its local copy (key, else the single local boss of that
+// class), and `StopFight()` once the peer has stopped listing it for 4 s (wipe,
+// leash, deaggro) -- unless the local game aggroed it on its own meanwhile.
+// Kill switch BOSSAGGRO_OFF.txt.
+// ---------------------------------------------------------------------------
+struct PeerFight {
+    ue::UObject* comp = nullptr;
+    double peerSeenAt = 0.0;     // last packet that listed it
+    double startedAt = 0.0;      // when we called StartFight (0 = not yet)
+    double triedAt = -1.0e9;
+    int tries = 0;
+};
+std::map<std::string, PeerFight> g_peerFights;   // key = OUR local boss key
+std::string TrimArg(const std::string& s);
+
+bool AggroOff() {
+    static double at = -1.0e9;
+    static bool off = false;
+    const double now = net::Now();
+    if (now - at > 5.0) { at = now; off = net::FileExists("BOSSAGGRO_OFF.txt"); }
+    return off;
+}
+
+bool StartedForPeer(const std::string& localKey) {
+    auto it = g_peerFights.find(localKey);
+    return it != g_peerFights.end() && it->second.startedAt > 0.0;
+}
+
+void AppendAggro(std::string* out) {
+    if (AggroOff()) return;
+    std::string parts;
+    int n = 0;
+    for (const BossEntry& e : BS().bosses) {
+        if (!e.aggro || StartedForPeer(e.key)) continue;
+        if (combat::HealthNorm(e.actor, nullptr) <= 0.0001) continue;
+        std::string key = e.key, cls = e.cls;
+        for (char& c : key) if (c == '"' || c == '\\') c = '_';
+        for (char& c : cls) if (c == '"' || c == '\\') c = '_';
+        if (n++) parts.push_back(',');
+        net::AppendFmt(&parts, "[\"%s\",\"%s\"]", key.c_str(), cls.c_str());
+    }
+    if (n) {
+        *out += ",\"bfa\":[";
+        *out += parts;
+        *out += ']';
+    }
+}
+
+void OnPeerAggro(const std::string& line) {
+    if (AggroOff()) return;
+    std::string sec;
+    if (!net::Section(line, "bfa", &sec)) return;
+    const double now = net::Now();
+    std::size_t i = 0;
+    while (true) {
+        const std::size_t q1 = sec.find('"', i);
+        if (q1 == std::string::npos) break;
+        const std::size_t q2 = sec.find('"', q1 + 1);
+        const std::size_t q3 = (q2 == std::string::npos) ? q2 : sec.find('"', q2 + 1);
+        const std::size_t q4 = (q3 == std::string::npos) ? q3 : sec.find('"', q3 + 1);
+        if (q4 == std::string::npos) break;
+        const std::string key = sec.substr(q1 + 1, q2 - q1 - 1);
+        const std::string cls = sec.substr(q3 + 1, q4 - q3 - 1);
+        i = q4 + 1;
+        bool byClass = false;
+        BossEntry* e = FindBoss(key, cls, &byClass);
+        if (!e || !Valid(e->comp)) continue;
+        PeerFight& f = g_peerFights[e->key];
+        f.comp = e->comp;
+        f.peerSeenAt = now;
+    }
+}
+
+void TickPeerFights() {
+    if (AggroOff()) { g_peerFights.clear(); return; }
+    const double now = net::Now();
+    for (auto it = g_peerFights.begin(); it != g_peerFights.end();) {
+        PeerFight& f = it->second;
+        const std::string& key = it->first;
+        if (!Valid(f.comp)) { it = g_peerFights.erase(it); continue; }
+        ue::UObject* actor = OwnerOf(f.comp);
+        const double hp = Valid(actor) ? combat::HealthNorm(actor, nullptr) : -1.0;
+        bool aggro = false;
+        CompBool(f.comp, "bIsAggroed", &aggro);
+        const bool listed = now - f.peerSeenAt < 4.0;
+        if (f.startedAt <= 0.0) {
+            if (!listed || hp <= 0.0001) { it = g_peerFights.erase(it); continue; }
+            if (aggro) {              // our own game is already in this fight
+                it = g_peerFights.erase(it);
+                continue;
+            }
+            if (f.tries < 3 && now - f.triedAt >= 2.0) {
+                f.triedAt = now;
+                f.tries += 1;
+                const bool ok = CallVoid(f.comp, "StartFight");
+                bool after = false;
+                CompBool(f.comp, "bIsAggroed", &after);
+                net::Log("bossaggro: [R13-BOSSAGGRO] peer is fighting %s -> StartFight() called=%d "
+                         "aggro now %d (try %d)", key.c_str(), ok ? 1 : 0, after ? 1 : 0, f.tries);
+                if (ok) f.startedAt = now;
+            }
+            ++it;
+            continue;
+        }
+        if (listed) { ++it; continue; }
+        // the peer left the fight (wipe, leash, death)
+        if (hp > 0.0001) {
+            const bool ok = CallVoid(f.comp, "StopFight");
+            net::Log("bossaggro: [R13-BOSSAGGRO] peer left the fight on %s -> StopFight() called=%d",
+                     key.c_str(), ok ? 1 : 0);
+        }
+        it = g_peerFights.erase(it);
+    }
+}
+
+// "bossfn <Function>" -- LAB: call a no-arg function on the nearest boss component.
+void CmdFn(const std::string& arg) {
+    const std::string fn = TrimArg(arg);
+    Scan();
+    BossEntry* best = nullptr;
+    double bestD = 1e30;
+    ue::UObject* me = net::Pawn();
+    for (BossEntry& e : BS().bosses) {
+        if (!Valid(e.actor)) continue;
+        const double d = Valid(me) ? Dist(net::Loc(me), net::Loc(e.actor)) : 0.0;
+        if (d < bestD) { bestD = d; best = &e; }
+    }
+    if (!best || fn.empty()) { net::Log("bossfn: no boss / no function"); return; }
+    bool a0 = false, a1 = false;
+    CompBool(best->comp, "bIsAggroed", &a0);
+    const bool ok = CallVoid(best->comp, fn.c_str());
+    CompBool(best->comp, "bIsAggroed", &a1);
+    net::Log("bossfn: %s.%s() called=%d aggro %d->%d d=%.0f", best->key.c_str(), fn.c_str(),
+             ok ? 1 : 0, a0 ? 1 : 0, a1 ? 1 : 0, bestD);
+}
+
 // ===========================================================================
 // the commands (cmd.txt): bossphase dump|force|sim|spawn
 // ===========================================================================
@@ -575,8 +749,10 @@ void CmdDump(const std::string& arg) {
         const auto bl = net::Loc(actor);
         const auto ml = net::Loc(net::Pawn());
         const double dx = bl.X - ml.X, dy = bl.Y - ml.Y, dz = bl.Z - ml.Z;
-        net::Log("bossdump: %s cls=%s phase=%d hp=%.3f t2=%.3f t3=%.3f aggro=%d at (%.0f %.0f %.0f) d=%.0f comp=%s",
-                 e.key.c_str(), e.cls.c_str(), e.phase, e.hp, e.t2, e.t3, e.aggro ? 1 : 0,
+        double temp = -1.0;
+        CompDouble(e.comp, "TempBossHealthCalc", &temp);
+        net::Log("bossdump: %s cls=%s phase=%d hp=%.3f temp=%.3f t2=%.3f t3=%.3f aggro=%d at (%.0f %.0f %.0f) d=%.0f comp=%s",
+                 e.key.c_str(), e.cls.c_str(), e.phase, e.hp, temp, e.t2, e.t3, e.aggro ? 1 : 0,
                  bl.X, bl.Y, bl.Z, std::sqrt(dx * dx + dy * dy + dz * dz),
                  net::FullName(e.comp).c_str());
     }
@@ -603,7 +779,28 @@ void CmdForce(const std::string& arg) {
         net::Log("bossphase force: no local boss to change (use `bossphase spawn` first)");
         return;
     }
-    BossEntry& e = B.bosses.front();
+    // "force 2 BigBottle": an optional key/class substring picks the boss (the
+    // front entry is whatever the scan met first -- r12_world3 forced the Dwarf).
+    std::string want;
+    {
+        const std::size_t sp = a.find(' ');
+        if (sp != std::string::npos) want = TrimArg(a.substr(sp + 1));
+    }
+    BossEntry* pick = &B.bosses.front();
+    if (!want.empty()) {
+        pick = nullptr;
+        for (BossEntry& c : B.bosses) {
+            if (c.key.find(want) != std::string::npos || c.cls.find(want) != std::string::npos) {
+                pick = &c;
+                break;
+            }
+        }
+        if (!pick) {
+            net::Log("bossphase force: no local boss matches '%s'", want.c_str());
+            return;
+        }
+    }
+    BossEntry& e = *pick;
     const double thr = (phase >= 3) ? e.t3 : e.t2;
     if (thr > 0.0 && e.hp > thr) {
         // The engine's own gate: put the copy under the threshold with the SAME
@@ -936,6 +1133,8 @@ void Serialize(std::string* out) {
     TickRetries();
     TickSpawnScan();
     ExpireEvents();
+    TickPeerFights();
+    AppendAggro(out);
 
     if (B.pending.empty()) return;
 
@@ -962,6 +1161,7 @@ void Serialize(std::string* out) {
 
 void OnPeerLine(const std::string& line) {
     if (!TG().bossSync) return;
+    OnPeerAggro(line);
     std::string sec;
     if (!net::Section(line, "bsp", &sec)) return;
 
@@ -1038,6 +1238,7 @@ void Reset() {
     B.retries.clear();
     B.appliedPhase.Clear();
     B.seenSeq.Clear();
+    g_peerFights.clear();
     // localSeq survives: the peer keeps what it has seen from us across our own
     // world changes, so counting from 1 again would get our events dropped
     B.lastScanAt = -1.0e9;
@@ -1098,10 +1299,20 @@ void CmdHp(const std::string& arg) {
     const double v = std::atof(TrimArg(arg).c_str());
     Scan();
     BossState& B = BS();
+    // lab verb: the nearest LIVING boss (r12_verify hit the Lady's corpse in the last arena)
+    BossEntry* best = nullptr;
+    double bestD = 1e30;
+    ue::UObject* me = net::Pawn();
     for (BossEntry& e : B.bosses) {
         if (!Valid(e.actor)) continue;
-        const bool ok = combat::SetHealthNorm(e.actor, v);
-        net::Log("bosshp: %s hp %.4f -> %.4f ok=%d", e.key.c_str(), combat::HealthNorm(e.actor, nullptr) , v, ok ? 1 : 0);
+        if (combat::HealthNorm(e.actor, nullptr) <= 0.0001) continue;
+        const double d = Valid(me) ? Dist(net::Loc(me), net::Loc(e.actor)) : 0.0;
+        if (d < bestD) { bestD = d; best = &e; }
+    }
+    if (best) {
+        const double before = combat::HealthNorm(best->actor, nullptr);
+        const bool ok = combat::SetHealthNorm(best->actor, v);
+        net::Log("bosshp: %s hp %.4f -> %.4f ok=%d d=%.0f", best->key.c_str(), before, v, ok ? 1 : 0, bestD);
         return;
     }
     net::Log("bosshp: no local boss");
@@ -1110,6 +1321,7 @@ void CmdHp(const std::string& arg) {
 bool OnCommand(const std::string& cmd, const std::string& rest) {
     if (cmd == "bosshp") { CmdHp(rest); return true; }
     if (cmd == "bossdespawn") { CmdDespawn(); return true; }
+    if (cmd == "bossfn") { CmdFn(rest); return true; }
     if (cmd != "bossphase" && cmd != "bossdump" && cmd != "bossspawn") return false;
 
     if (cmd == "bossdump") {

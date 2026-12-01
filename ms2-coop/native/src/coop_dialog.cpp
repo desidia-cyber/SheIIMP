@@ -308,6 +308,14 @@ std::string g_fakeCineName = "FAKE_SEQUENCE";
 // listener / replay
 int g_subWidgetLogged = 0;
 bool g_subShown = false;
+// [R12-SUBCLEAR] the WBP_Subtitle_Base_C the listener painted (and the one it created):
+// HideSubtitle only cleared the dialogue HUD, so the line stayed on screen for good.
+ue::ObjRef g_subWidget;
+ue::ObjRef g_subCreated;
+// [R12-DLGECHO] the last dialogue THIS client ran, so the same bark echoed back by the
+// partner (both walked past the NPC) is not replayed a second time.
+std::string g_lastMineDlg;
+double g_lastMineDlgAt = -1.0e9;
 std::string g_subText;
 ue::ObjRef g_cineActor;
 int g_cineSeq = -1;
@@ -811,18 +819,36 @@ bool NodeLine(ue::UObject* asset, int nodeIndex, std::string* speaker, std::stri
 // ---------------------------------------------------------------------------
 // the listener's subtitle block (the game's own dialogue HUD widget)
 // ---------------------------------------------------------------------------
-ue::UObject* HudDialogueWidget() {
-    static ue::UObject* cached = nullptr;
-    if (Valid(cached)) return cached;
-    std::vector<ue::UObject*> list = ue::FindAllOf("WBP_HUD_Dialogue_C");
-    for (ue::UObject* w : list) {
-        if (Valid(w)) {
-            cached = w;
-            return w;
-        }
+// [R12-SUBHUD] a LIVE instance with a real CRT_DialogueSubtitles: the first object
+// FindAllOf returned was the archetype ("WBP_HUD_Dialogue", no block), so the HUD
+// path never painted and the listener fell back to WBP_Subtitle_Base_C.
+ue::ObjRef g_hudDlg;
+ue::UObject* HudSubtitleBlock(ue::UObject* w) {
+    if (!Valid(w)) return nullptr;
+    ue::UObject* block = nullptr;
+    if (ue::Get<ue::UObject*>(w, "CRT_DialogueSubtitles", block) && Valid(block)) return block;
+    block = nullptr;
+    if (ue::ReadMem(reinterpret_cast<std::uint8_t*>(w) + 0x380, &block, sizeof(block)) &&
+        Valid(block) && ue::GetName(block).find("CRT_DialogueSubtitles") != std::string::npos) {
+        return block;   // dump offset (WBP_HUD_Dialogue.hpp: CRT_DialogueSubtitles @0x380)
     }
-    cached = nullptr;
     return nullptr;
+}
+ue::UObject* HudDialogueWidget() {
+    if (Valid(g_hudDlg) && HudSubtitleBlock(g_hudDlg.Get())) return g_hudDlg.Get();
+    std::vector<ue::UObject*> list = ue::FindAllOf("WBP_HUD_Dialogue_C");
+    ue::UObject* best = nullptr;
+    for (ue::UObject* w : list) {
+        if (!Valid(w)) continue;
+        if (ue::GetName(w).rfind("Default__", 0) == 0) continue;
+        if (!HudSubtitleBlock(w)) continue;
+        Fn inView(w, "IsInViewport");
+        const bool iv = inView.ok() && inView.run() && inView.get<bool>("ReturnValue");
+        if (!best || iv) best = w;
+        if (iv) break;
+    }
+    g_hudDlg = best;
+    return best;
 }
 
 bool TextFromString(const std::string& text, FTextRaw* out) {
@@ -943,6 +969,7 @@ ue::UObject* PickSubtitleWidget(int* createdOut, int* seenOut) {
     if (createdOut) *createdOut = 0;
     std::vector<ue::UObject*> list = ue::FindAllOf("WBP_Subtitle_Base_C");
     if (seenOut) *seenOut = (int)list.size();
+    if (Valid(g_subCreated)) return g_subCreated.Get();   // [R12-SUBCLEAR] reuse ours
     for (ue::UObject* c : list) {
         if (!Valid(c)) continue;
         Fn inView(c, "IsInViewport");
@@ -950,6 +977,7 @@ ue::UObject* PickSubtitleWidget(int* createdOut, int* seenOut) {
     }
     if (ue::UObject* made = CreateSubtitleWidget()) {
         if (createdOut) *createdOut = 1;
+        g_subCreated = made;
         return made;
     }
     for (ue::UObject* c : list) {
@@ -1018,10 +1046,45 @@ bool ShowSubtitleFText(const FTextRaw& t, const std::string& forLog) {
                  ok ? "shown" : "FAILED", (int)list.size(), created, inView ? 1 : 0,
                  ok ? 1 : 0, forLog.substr(0, 48).c_str());
     }
+    if (ok && Valid(w)) g_subWidget = w;
     return ok;
 }
 
-bool ShowSubtitle(const std::string& text) {
+// [R12-SUBHUD] what the HUD looked like before the listener painted on it
+bool g_hudSaved = false;
+std::uint8_t g_hudVis = 1;
+std::uint8_t g_hudOverlayVis = 0;
+float g_hudOpacity = 1.0f;
+float g_hudOverlayOpacity = 1.0f;
+
+std::uint8_t GetVis(ue::UObject* o, std::uint8_t dflt) {
+    Fn f(o, "GetVisibility");
+    if (f.ok() && f.run()) return f.get<std::uint8_t>("ReturnValue");
+    return dflt;
+}
+float GetOpacity(ue::UObject* o, float dflt) {
+    Fn f(o, "GetRenderOpacity");
+    if (f.ok() && f.run()) return f.get<float>("ReturnValue");
+    return dflt;
+}
+void SetVis(ue::UObject* o, std::uint8_t v) {
+    if (!Valid(o)) return;
+    Fn f(o, "SetVisibility");
+    if (f.ok()) {
+        f.set<std::uint8_t>("InVisibility", v);
+        f.run();
+    }
+}
+void SetOpacity(ue::UObject* o, float v) {
+    if (!Valid(o)) return;
+    Fn f(o, "SetRenderOpacity");
+    if (f.ok()) {
+        f.set<float>("InOpacity", v);
+        f.run();
+    }
+}
+
+bool ShowSubtitle(const std::string& text, const FTextRaw* nodeText = nullptr) {
     if (text.empty() || !TG().dlgEnabled) return false;
     ue::UObject* w = HudDialogueWidget();
     if (!Valid(w)) {
@@ -1032,8 +1095,8 @@ bool ShowSubtitle(const std::string& text) {
         }
         return false;
     }
-    ue::UObject* block = nullptr;
-    if (!ue::Get<ue::UObject*>(w, "CRT_DialogueSubtitles", block) || !Valid(block)) {
+    ue::UObject* block = HudSubtitleBlock(w);
+    if (!Valid(block)) {
         if (g_subLogs < 2) {
             ++g_subLogs;
             net::Log("dlg: %s has no CRT_DialogueSubtitles -- no subtitle block",
@@ -1042,7 +1105,28 @@ bool ShowSubtitle(const std::string& text) {
         return false;
     }
     FTextRaw t;
-    const bool haveText = TextFromString(text, &t);
+    bool haveText = false;
+    if (nodeText != nullptr && nodeText->w[0] != 0) {
+        t = *nodeText;          // the asset's own (localised) FText
+        haveText = true;
+    } else {
+        haveText = TextFromString(text, &t);
+    }
+    ue::UObject* overlay = nullptr;
+    ue::Get<ue::UObject*>(w, "Overlay_Dialogue", overlay);
+    if (!g_hudSaved) {
+        g_hudSaved = true;
+        g_hudVis = GetVis(w, 1);
+        g_hudOpacity = GetOpacity(w, 1.0f);
+        g_hudOverlayVis = Valid(overlay) ? GetVis(overlay, 0) : 0;
+        g_hudOverlayOpacity = Valid(overlay) ? GetOpacity(overlay, 1.0f) : 1.0f;
+    }
+    SetOpacity(w, 1.0f);
+    if (Valid(overlay)) {
+        SetVis(overlay, 3);
+        SetOpacity(overlay, 1.0f);
+    }
+    SetVis(block, 3);
     bool ok = false;
     if (haveText) {
         Fn set(block, "SetText");
@@ -1086,6 +1170,22 @@ bool ShowSubtitle(const std::string& text) {
 }
 
 void HideSubtitle() {
+    // [R12-SUBCLEAR] take the game subtitle widget down too (kill switch SUBCLEAR_OFF.txt)
+    if (Valid(g_subWidget) && !net::FileExists("SUBCLEAR_OFF.txt")) {
+        ue::UObject* w = g_subWidget.Get();
+        Fn vis(w, "SetVisibility");
+        if (vis.ok()) {
+            vis.set<std::uint8_t>("InVisibility", 1);   // Collapsed
+            vis.run();
+        }
+        bool removed = false;
+        if (Valid(g_subCreated) && g_subCreated.Get() == w) {
+            Fn rm(w, "RemoveFromParent");
+            removed = rm.ok() && rm.run();
+        }
+        net::Log("dlg: [R12-SUBCLEAR] subtitle widget hidden (removed=%d)", removed ? 1 : 0);
+        g_subWidget = nullptr;
+    }
     if (!g_subShown) return;
     g_subShown = false;
     g_subText.clear();
@@ -1093,6 +1193,20 @@ void HideSubtitle() {
     if (!Valid(w)) return;
     Fn clear(w, "ClearSubtitles");
     if (clear.ok()) clear.run();
+    // [R12-SUBHUD] hand the HUD back the way it was, unless this client is now in a
+    // conversation of its own (the game owns the HUD then)
+    if (g_hudSaved && !(g_mine.active && g_mine.kind == 1)) {
+        SetVis(w, g_hudVis);
+        SetOpacity(w, g_hudOpacity);
+        ue::UObject* overlay = nullptr;
+        if (ue::Get<ue::UObject*>(w, "Overlay_Dialogue", overlay) && Valid(overlay)) {
+            SetVis(overlay, g_hudOverlayVis);
+            SetOpacity(overlay, g_hudOverlayOpacity);
+        }
+        net::Log("dlg: [R12-SUBHUD] dialogue HUD restored (vis=%d overlayVis=%d)", (int)g_hudVis,
+                 (int)g_hudOverlayVis);
+    }
+    g_hudSaved = false;
 }
 
 bool PlayVoice(const std::string& soundPath) {
@@ -1102,6 +1216,51 @@ bool PlayVoice(const std::string& soundPath) {
         if (g_voiceLogs < 3) {
             ++g_voiceLogs;
             net::Log("dlg: voice asset not found: %s", soundPath.c_str());
+        }
+        return false;
+    }
+    // [R12-VOICEAK] the dialogue voices are Wwise events (AE_VO_*, UAkAudioEvent), not a
+    // USoundBase.  SpawnSound2D on one faulted inside the engine every line (swallowed by
+    // the ProcessEvent guard, r12_verify / r12_tag).  Post the event on our own pawn
+    // through the Wwise API instead; never hand a non-USoundBase to SpawnSound2D.
+    // Kill switch VOICEAK_OFF.txt (old SpawnSound2D path).
+    const std::string cls = ue::GetClassName(snd);
+    if (cls.find("AkAudioEvent") != std::string::npos && !net::FileExists("VOICEAK_OFF.txt")) {
+        ue::UObject* pawn = net::Pawn();
+        if (!Valid(pawn)) return false;
+        bool ok = false;
+        const char* how = "none";
+        {
+            Fn post(snd, "PostOnActor");
+            if (post.ok()) {
+                post.set<ue::UObject*>("Actor", pawn);
+                post.set<bool>("bStopWhenAttachedObjectDestroyed", false);
+                ok = post.run();
+                how = "AkAudioEvent::PostOnActor";
+            }
+        }
+        if (!ok) {
+            ue::UObject* ak = ue::FindObject("/Script/AkAudio.Default__AkGameplayStatics");
+            Fn post(ak, "PostEvent");
+            if (post.ok()) {
+                post.set<ue::UObject*>("AkEvent", snd);
+                post.set<ue::UObject*>("Actor", pawn);
+                post.set<bool>("bStopWhenAttachedToDestroyed", false);
+                ok = post.run();
+                how = "AkGameplayStatics::PostEvent";
+            }
+        }
+        if (g_voiceLogs < 4) {
+            ++g_voiceLogs;
+            net::Log("dlg: [R12-VOICEAK] voice %s -> %s via %s (listener)", net::NameOf(snd).c_str(),
+                     ok ? "posted" : "FAILED", how);
+        }
+        return ok;
+    }
+    if (cls.find("Sound") == std::string::npos) {
+        if (g_voiceLogs < 4) {
+            ++g_voiceLogs;
+            net::Log("dlg: voice %s is a %s, not a sound -- not played", net::NameOf(snd).c_str(), cls.c_str());
         }
         return false;
     }
@@ -1561,6 +1720,10 @@ void SampleLocal() {
     const bool ended = !next.active && was;
     const int prevKind = g_mine.kind;
     const double prevAt = g_mine.at;
+    if (g_mine.active && g_mine.kind == 1 && !g_mine.name.empty()) {   // [R12-DLGECHO]
+        g_lastMineDlg = g_mine.name;
+        g_lastMineDlgAt = Now();
+    }
     g_mine = next;
 
     if (started) {
@@ -2049,8 +2212,20 @@ void CinematicReplayTick() {
 // the vote window.  Runs at 2 Hz on the side that is NOT in a dialogue.
 // ===========================================================================
 void ListenerTick() {
-    const bool listening = TG().dlgEnabled && D().peer.active && D().peer.kind == 1 &&
-                           dialog::PeerLocked() && !(g_mine.active && g_mine.kind == 1);
+    bool listening = TG().dlgEnabled && D().peer.active && D().peer.kind == 1 &&
+                     dialog::PeerLocked() && !(g_mine.active && g_mine.kind == 1);
+    // [R12-DLGECHO] the partner is running the SAME dialogue this client just ran (a
+    // proximity bark both players triggered): this client already heard it.
+    if (listening && !D().peer.name.empty() && D().peer.name == g_lastMineDlg &&
+        Now() - g_lastMineDlgAt < 30.0 && !net::FileExists("DLGECHO_OFF.txt")) {
+        static int echoLogs = 0;
+        if (echoLogs < 4) {
+            ++echoLogs;
+            net::Log("dlg: [R12-DLGECHO] peer runs %s too (ours ended %.1fs ago) -- not replayed",
+                     g_lastMineDlg.c_str(), Now() - g_lastMineDlgAt);
+        }
+        listening = false;
+    }
     if (!listening) {
         if (g_lastListenNode >= 0) {
             g_lastListenNode = -1;
@@ -2088,9 +2263,11 @@ void ListenerTick() {
     }
     // the subtitle block: speaker + line + (at a choice node) the options
     std::string text;
-    if (!speaker.empty()) text += speaker + ": ";
+    // [R12-SUBHUD] the wire's "speaker" is the speech node's object name
+    // ("Dialogue_SpartaSpeechNode_13_14"), not a person: never print it
+    if (!speaker.empty() && speaker.rfind("Dialogue_", 0) != 0) text += speaker + ": ";
     text += line;
-    if (!opts.empty() && D().peer.opts > 0) {
+    if (!opts.empty() && D().peer.opts > 1) {
         text += "  [";
         for (std::size_t i = 0; i < opts.size() && i < 4; ++i) {
             if (i) text += " | ";
@@ -2106,9 +2283,15 @@ void ListenerTick() {
     bool haveNodeText = Valid(speech) && ReadFTextBytes(
         reinterpret_cast<const std::uint8_t*>(speech) + kSpeechText, &nodeText);
     if (!haveNodeText && !text.empty()) haveNodeText = TextFromString(text, &nodeText);
-    if (haveNodeText) ShowSubtitleFText(nodeText, text);
-    if (!text.empty()) ShowSubtitle(text);
-    if (!voice.empty()) PlayVoice(voice);
+    // [R12-SUBHUD] WBP_Subtitle_Base_C is the game's full-screen narration card: creating
+    // one turned the listener's whole view into a fog backdrop that stayed after the line
+    // (r12_dlg1/r12_dlg2 screenshots).  Only with SUBTITLEBASE_ON.txt now; the listener
+    // paints on the dialogue HUD's own subtitle bar instead.
+    if (haveNodeText && net::FileExists("SUBTITLEBASE_ON.txt")) ShowSubtitleFText(nodeText, text);
+    const bool plainLine = (D().peer.opts <= 1) && haveNodeText;
+    if (!text.empty()) ShowSubtitle(text, plainLine ? &nodeText : nullptr);
+    // [R12-VOICEONCE] the 2 s re-apply keeps the subtitle up; the voice plays once per node
+    if (!voice.empty() && (!sameNode || net::FileExists("VOICEONCE_OFF.txt"))) PlayVoice(voice);
     if (!text.empty() || !voice.empty()) ++g_linesReal;
     if (g_listenNodes <= 20) {
         net::Log("dlg: LISTEN node=%d speaker=%s line=%s voice=%s options=%d", node,
@@ -2153,6 +2336,12 @@ void ResolveVotesIfDue() {
     auto it = g_votes.find(key);
     if (it == g_votes.end() || it->second.resolved) return;
     VoteTally& t = it->second;
+    // [R12-VOTEMULTI] a plain speech node (one option) is not a choice: the game advances
+    // it itself.  Forcing option 0 on the timeout cut long voiced lines short.
+    if (t.opts < 2 && !net::FileExists("VOTEMULTI_OFF.txt")) {
+        t.resolved = true;
+        return;
+    }
     const int expected = InZoneWithPeer() ? 2 : 1;      // an absent peer abstains
     const int timeout = VoteTimeoutSeconds();
     const bool allVoted = (int)t.byPlayer.size() >= expected;
@@ -2834,7 +3023,16 @@ void CmdStartImpl(const std::string& rest) {
     }
     ue::UObject* asset = nullptr;
     if (!dlgOverride.empty()) {
-        asset = net::Find(dlgOverride, true);
+        if (!dlgOverride.empty() && dlgOverride[0] == '/') {
+            asset = net::Find(dlgOverride, true);
+        } else {   // a bare name: any LOADED dialogue asset with that name (lab only)
+            for (const char* cls : {"SpartaDialogue", "DlgDialogue"}) {
+                for (ue::UObject* a : ue::FindAllOf(cls)) {
+                    if (Valid(a) && ue::GetName(a) == dlgOverride) { asset = a; break; }
+                }
+                if (Valid(asset)) break;
+            }
+        }
         if (Valid(asset)) {
             ue::Set<ue::UObject*>(comp, "DlgDialogue", asset);
             ue::SetBool(comp, "SkipParticipantsCheck", true);
@@ -3021,6 +3219,87 @@ void CmdCineStop(const std::string&) {
     net::Log("cinestop: ForceStopCinematic ok=%d", ok ? 1 : 0);
 }
 void CmdVoteSim(const std::string&) { VoteSelfCheck(); }
+
+// [R12-CAMDUMP] camdump -- what the local view is: the view target, where the camera is
+// against the pawn, and every user widget in the viewport (the listener's "fog" probe).
+void CmdCamDump(const std::string&) {
+    ue::UObject* pc = net::PC();
+    ue::UObject* pawn = net::Pawn();
+    ue::UObject* vt = nullptr;
+    if (Valid(pc)) {
+        Fn g(pc, "GetViewTarget");
+        if (g.ok() && g.run()) vt = g.get<ue::UObject*>("ReturnValue");
+    }
+    ue::UObject* cam = nullptr;
+    if (Valid(pc)) ue::Get<ue::UObject*>(pc, "PlayerCameraManager", cam);
+    double cx = 0, cy = 0, cz = 0;
+    if (Valid(cam)) {
+        Fn l(cam, "GetCameraLocation");
+        if (l.ok() && l.run()) {
+            struct V3 { double x, y, z; } v = l.get<V3>("ReturnValue");
+            cx = v.x; cy = v.y; cz = v.z;
+        }
+    }
+    const Vec3 pl = Valid(pawn) ? net::Loc(pawn) : Vec3{};
+    const double d = std::sqrt((cx - pl.X) * (cx - pl.X) + (cy - pl.Y) * (cy - pl.Y) + (cz - pl.Z) * (cz - pl.Z));
+    net::Log("camdump: viewTarget=%s pawn=%s cam=%s camLoc=(%.0f %.0f %.0f) pawnLoc=(%.0f %.0f %.0f) d=%.0f",
+             net::NameOf(vt).c_str(), net::NameOf(pawn).c_str(), net::NameOf(cam).c_str(), cx, cy, cz,
+             pl.X, pl.Y, pl.Z, d);
+    int n = 0;
+    for (ue::UObject* w : ue::FindAllOf("UserWidget")) {
+        if (!Valid(w) || ue::GetName(w).rfind("Default__", 0) == 0) continue;
+        Fn iv(w, "IsInViewport");
+        if (!(iv.ok() && iv.run() && iv.get<bool>("ReturnValue"))) continue;
+        Fn gv(w, "GetVisibility");
+        const int vis = (gv.ok() && gv.run()) ? (int)gv.get<std::uint8_t>("ReturnValue") : -1;
+        if (vis == 1 || vis == 2) continue;   // collapsed / hidden
+        if (++n <= 40) net::Log("camdump: widget %s vis=%d", ue::GetName(w).c_str(), vis);
+    }
+    net::Log("camdump: %d visible widget(s) in the viewport", n);
+}
+
+// [R12-DLGSCAN] dlgscan -- every LOADED dialogue asset that has a node with two or more
+// TEXT options (a real player choice; a selector's untexted edges do not count), and
+// which NPC carries it.  Lab only: finds a conversation the vote test can drive.
+void CmdScan(const std::string&) {
+    int assets = 0, hits = 0;
+    for (const char* cls : {"DlgDialogue", "SpartaDialogue"}) {
+        for (ue::UObject* a : ue::FindAllOf(cls)) {
+            if (!Valid(a)) continue;
+            if (ue::GetName(a).rfind("Default__", 0) == 0) continue;
+            ++assets;
+            ObjArr nodes;
+            if (!ReadArr(a, "Nodes", kDlgNodes, &nodes) || nodes.num <= 0 || nodes.num > 8192) continue;
+            for (int i = 0; i < nodes.num; ++i) {
+                std::vector<std::string> o = NodeOptions(a, i);
+                int texted = 0;
+                for (const std::string& t : o) if (!t.empty()) ++texted;
+                if (texted < 2) continue;
+                ++hits;
+                std::string list;
+                for (std::size_t k = 0; k < o.size() && k < 4; ++k) list += (k ? " | " : "") + o[k].substr(0, 30);
+                net::Log("dlgscan: %s node=%d options=%d [%s]", ue::GetName(a).c_str(), i, (int)o.size(), list.c_str());
+                break;
+            }
+        }
+    }
+    for (ue::UObject* inst : ue::FindAllOf("BPC_DialogueInstigator_C")) {
+        if (!Valid(inst)) continue;
+        ue::UObject* d = nullptr;
+        ue::Get<ue::UObject*>(inst, "DlgDialogue", d);
+        ue::UObject* owner = ue::GetOuter(inst);
+        std::string where = "-";
+        if (Valid(owner)) {
+            const Vec3 p = net::Loc(owner);
+            char b[96];
+            std::snprintf(b, sizeof(b), "%.0f %.0f %.0f", p.X, p.Y, p.Z);
+            where = b;
+        }
+        net::Log("dlgscan: instigator %s dialogue=%s owner=%s at %s", net::NameOf(inst).c_str(),
+                 Valid(d) ? ue::GetName(d).c_str() : "-", Valid(owner) ? ue::GetName(owner).c_str() : "-", where.c_str());
+    }
+    net::Log("dlgscan: %d loaded dialogue asset(s), %d with a choice node", assets, hits);
+}
 
 // pdreset -- put the stand-in body's health back to full after the DIALOG/CINE blocks
 // used `pdtest`.  Without it the 0.1 that `pdtest` left behind is charged to the peer

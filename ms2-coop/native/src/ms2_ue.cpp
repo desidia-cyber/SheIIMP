@@ -307,6 +307,13 @@ UObject* VirtualGetWorld(UObject* o) {
 }
 
 bool ReadMem(const void* src, void* dst, size_t n) { return SafeRead(src, dst, n); }
+// [R12-VFXNATIVE] true when p is inside the game's .text; rva = p - image base.
+bool InGameText(const void* p, uintptr_t* rva) {
+    const uint8_t* q = static_cast<const uint8_t*>(p);
+    if (!g_textLo || !g_textHi || q < g_textLo || q >= g_textHi) return false;
+    if (rva) *rva = reinterpret_cast<uintptr_t>(q) - g_res.imageBase;
+    return true;
+}
 bool WriteMem(void* dst, const void* src, size_t n) { return SafeWrite(dst, src, n); }
 
 bool PlausiblePtr(const void* p) {
@@ -1534,6 +1541,7 @@ uint64 NameKey(const FName& n) {
     return ((uint64)n.ComparisonIndex << 32) | (uint64)n.Number;
 }
 
+bool DescGenOff();   // [R12-DESCGEN]
 struct ObjIndex {
     std::mutex lock;
     int32_t    scanned = 0;                                    // slots already indexed
@@ -1622,6 +1630,11 @@ void IndexSlotLocked(const uint8_t* chunkBase, int32_t chunkFirst, int32_t slot)
     if (it == g_idx.byClass.end()) {
         it = g_idx.byClass.emplace((const void*)c, std::vector<int32_t>()).first;
         g_idx.classes.push_back((const void*)c);
+        // [R12-DESCGEN] a new class invalidates every cached descendant list NOW.  The
+        // old count compare missed "one class added + one emptied class dropped" in
+        // the same interval (same count): FindAllOf("Character") then never returned
+        // a freshly spawned boss and the host never published it (r12_gkill).
+        if (!DescGenOff()) g_idx.desc.clear();
         // Remember the parent pointer: "is this class below that one" is then a walk
         // in memory instead of two engine reads per step.  The descendant list below
         // asks it once per class, thousands of times per query.
@@ -1797,6 +1810,28 @@ bool IsChildOfFast(const void* c, const void* base) {
 // The classes whose instances a query for |base| must visit: |base| plus every
 // indexed class below it.  Cached per base class and invalidated when the set of
 // classes changes (which is what a map load looks like from here).
+// [R12-DESCGEN] kill switch DESCGEN_OFF.txt next to the dll: the old count compare only
+bool DescGenOff() {
+    static int v = -1;
+    if (v < 0) {
+        v = 0;
+        HMODULE m = nullptr;
+        wchar_t path[MAX_PATH] = {0};
+        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                   GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCWSTR>(&DescGenOff), &m) &&
+            GetModuleFileNameW(m, path, MAX_PATH) > 0) {
+            wchar_t* slash = wcsrchr(path, L'\\');
+            if (slash) {
+                slash[1] = 0;
+                wcscat_s(path, L"DESCGEN_OFF.txt");
+                v = (GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES) ? 1 : 0;
+            }
+        }
+    }
+    return v != 0;
+}
+
 const std::vector<const void*>& DescendantsOfLocked(const void* base) {
     ProfScope _prof("descendants", nullptr);
     // A class whose instances are all gone (a blueprint class destroyed by a map
@@ -1809,8 +1844,13 @@ const std::vector<const void*>& DescendantsOfLocked(const void* base) {
             if (b != g_idx.byClass.end()) g_idx.byClass.erase(b);
             g_idx.classes[i] = g_idx.classes.back();
             g_idx.classes.pop_back();
-            if (g_idx.descClassCount != g_idx.classes.size()) {
-                g_idx.desc.clear();
+            if (DescGenOff()) {
+                if (g_idx.descClassCount != g_idx.classes.size()) {
+                    g_idx.desc.clear();
+                    g_idx.descClassCount = g_idx.classes.size();
+                }
+            } else {
+                g_idx.desc.clear();   // [R12-DESCGEN] always: a count compare is ABA-prone
                 g_idx.descClassCount = g_idx.classes.size();
             }
         } else {
@@ -3539,7 +3579,9 @@ void DetourProcessEvent(UObject* self, UFunction* fn, void* parms) {
     // mod's only way to block a blueprint-authored reset (see HookPreSkip).
     if (!skipOriginal && g_peTrampoline) {
         if (!CallProcessEventAt((uintptr_t)g_peTrampoline, self, fn, parms))
-            ms2::Logf("original ProcessEvent faulted -- swallowed (%s)", DescribeLastFault().c_str());
+            ms2::Logf("original ProcessEvent faulted -- swallowed in %s on %s (%s)",
+                      fn ? GetFullName((UObject*)fn).c_str() : "?",
+                      self ? GetFullName(self).c_str() : "?", DescribeLastFault().c_str());
     }
     const uint64 costB = ProfTicks();
     // [R5-DEATH] end

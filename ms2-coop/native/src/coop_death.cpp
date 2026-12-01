@@ -2442,6 +2442,7 @@ void OnDeathDetected(UObject* pawn) {
 void ResolveAlive(const char* reason) {
     DeathState& D = state().death;
     const bool weRespawned = (D.respawnStep != 0) || g_freshBody;
+    const bool wipeFollow = D.followerRespawn != 0 && D.partyCase == COOP_CASE_WIPE && !IsHost();
     g_freshBody = false;
     net::Log("COOP DEATH resolved: %s (case %d, stacks %d)", reason, D.partyCase, D.stacks);
     D.pending = false;
@@ -2487,6 +2488,29 @@ void ResolveAlive(const char* reason) {
     // re-spawned the bag -- it either survived or it did not).
     money::NoteRespawn();
     // [R8-MONEY] end
+    // [R13-WIPETP] r13_b1: after a party wipe the host's game reset put the host back at
+    // its beacon, while this guest was revived where it fell -- alone in the boss arena,
+    // next to its own copy of the boss.  The wipe sends the whole party back: the guest
+    // joins the host (the `tp` primitive streams the far ground first).
+    // Kill switch WIPETP_OFF.txt.
+    if (weRespawned && wipeFollow && !net::FileExists("WIPETP_OFF.txt")) {
+        const PeerState& P = state().peer;
+        UObject* self = net::Pawn();
+        if (P.hasX && ue::IsValid(self)) {
+            const Vec3 me = net::Loc(self);
+            const double dx = P.pos.X - me.X, dy = P.pos.Y - me.Y, dz = P.pos.Z - me.Z;
+            const double d = std::sqrt(dx * dx + dy * dy + dz * dz);
+            if (d > 3000.0) {
+                puppet::StartTp(self, P.pos.X, P.pos.Y, P.pos.Z + 120.0);
+                net::Log("COOP DEATH [R13-WIPETP] wipe: guest sent to the host at %.0f %.0f %.0f (%.0f uu)",
+                         P.pos.X, P.pos.Y, P.pos.Z, d);
+            } else {
+                net::Log("COOP DEATH [R13-WIPETP] wipe: guest already near the host (%.0f uu)", d);
+            }
+        } else {
+            net::Log("COOP DEATH [R13-WIPETP] wipe: no host position -- guest stays");
+        }
+    }
 }
 
 // The pended case is re-asked from the state as it is NOW (doc 41 / coop_policy's

@@ -69,7 +69,20 @@ using ue::UFunction;
 // literals from the Lua that are not in coop_state.h
 // ---------------------------------------------------------------------------
 constexpr double kInf          = std::numeric_limits<double>::infinity();
-constexpr double kDeadHp       = 0.01;   // main.lua:1392, 1849, 1908
+// [R12-DEADHP] main.lua:1392/1849/1908 treated hp <= 0.01 as dead.  A boss a real hit leaves
+// at 1% is ALIVE: the peer mirrored 1%, called it a death, killed its copy and sent 0 back,
+// so the owner's copy died as a "mirrored death" too and neither side rolled the loot
+// (r12_arena1, MothKnight).  Dead now means effectively zero health.
+// Kill switch DEADHP_OFF.txt restores 0.01.
+static double DeadHpValue() {
+    static int off = -1;
+    if (off < 0) {
+        off = net::FileExists("DEADHP_OFF.txt") ? 1 : 0;
+        if (off) net::Log("DEADHP_OFF.txt present -- hp <= 0.01 counts as dead again");
+    }
+    return off ? 0.01 : 0.0001;
+}
+#define kDeadHp (DeadHpValue())
 constexpr double kNoDamageHp   = 0.05;   // main.lua:3901 (puppetDamage floor)
 constexpr double kNearOwnMoved = 200.0;  // main.lua:1871 "the host really moved it"
 constexpr double kNearGood     = 30.0;   // main.lua:1878 npc verdict tolerance
@@ -1135,6 +1148,25 @@ void KillTailLogged(const std::string& tail, const char* reason) {
         }
     }
     const char* why = (reason && *reason) ? reason : "sync";
+    // [R13-KILLSP] The peer names a spawned enemy by its spawner ("SP_<spawner tail>").
+    // When this client's own spawner made its own copy (no mirror, no alias yet -- rig
+    // r13_s1: the guest's Dwarf, spawned during the intro replay, stayed alive at hp
+    // 0.73 after the host killed it) the alias lookup above finds nothing.  The local
+    // spawner's SpawnedEnemy is that copy.  Kill switch: KILLSP_OFF.txt.
+    if (!target && tail.size() > 3 && tail.compare(0, 3, "SP_") == 0 &&
+        !net::FileExists("KILLSP_OFF.txt")) {
+        const std::string spTail = tail.substr(3);
+        for (const NamedActor& sp : state().combat.spawners) {
+            if (sp.tail != spTail || !Live(sp.obj)) continue;
+            UObject* e = nullptr;
+            if (ue::Get<UObject*>(sp.obj, "SpawnedEnemy", e) && e && Live(e)) {
+                target = e;
+                net::Log("killTail %s (%s): [R13-KILLSP] resolved via the local spawner -> %s",
+                         tail.c_str(), why, net::Tail(e).c_str());
+            }
+            break;
+        }
+    }
     if (target) {
         // [R7-DROPS] G6: this death happened because the PEER's copy died, so the
         // peer's client is the one that rolls the loot.  Tell the drops module

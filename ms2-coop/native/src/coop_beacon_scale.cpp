@@ -113,6 +113,29 @@ bool OnFastTravelNotifyPre(UObject* self, UFunction*, void*) {
     return false;   // never veto
 }
 
+// [R12-BEACONLIT] What lighting a beacon actually changes.  Rig r12_beacon2: the guest's
+// real hold (BPC_IH_Hold_LandingArea_Menu -> HoldInteractionCompleted) lit checkpoint
+// 1927193312 -- landing-area notify, cleansed-beacons achievement, prompt turned to
+// "Rest at beacon" -- while bIsEnabled and bIsActive stayed 0 on both clients, so the
+// old bIsActive rule never sent state 2.  The game's own answer is IsCleansed() /
+// GetIsUnlocked() (save-object backed): watch those on the beacon we stand at and send
+// state 2 for 3 s when either turns true.  Kill switch: BEACONLIT_OFF.txt.
+int BeaconBool(UObject* b, const char* fn) {
+    if (!Live(b)) return -1;
+    UFunction* f = ue::FindFunction(b, fn);
+    if (!f) return -1;
+    ue::Params p(f);
+    if (!ue::Call(b, f, p.data())) return -1;
+    return p.Get<bool>("ReturnValue") ? 1 : 0;
+}
+std::string g_litWatchTail;
+int g_litWatchCleansed = -1;
+int g_litWatchUnlocked = -1;
+double g_litUntil = 0.0;
+std::string g_litTail;
+int g_bcLitSent = 0;
+int g_bcUnlockSynced = 0;
+
 void SampleLocalBeacon() {
     if (!g_ftHooked) {
         g_ftHooked = ue::HookPreSkipName("OnFastTravelNotify", &OnFastTravelNotifyPre);
@@ -158,21 +181,62 @@ void SampleLocalBeacon() {
     static std::string s_ftTail;
     const double nowW = static_cast<double>(net::Wall());
     const bool afterDeath = net::Now() - g_lastDeathSeenAt < 20.0;
-    if (jumpedFar && Live(nearestBeacon) && state().local.role == "host" && afterDeath) {
+    // [R13-GUESTFT] either player's fast travel pulls the partner (it was host-only, so a
+    // guest fast travel split the pair).  The follower's own jump lands within 1500 uu of
+    // the beacon, so its echo never teleports the traveller back.  GUESTFT_OFF.txt = old.
+    static int s_guestFtOff = -1;
+    if (s_guestFtOff < 0) s_guestFtOff = net::FileExists("GUESTFT_OFF.txt") ? 1 : 0;
+    const bool ftSender = state().local.role == "host" || !s_guestFtOff;
+    if (jumpedFar && Live(nearestBeacon) && ftSender && afterDeath) {
         net::Log("beacon: long jump to %s right after a death -- a respawn, not a fast travel",
                  net::Tail(nearestBeacon).c_str());
     }
-    if (jumpedFar && Live(nearestBeacon) && state().local.role == "host" && !afterDeath) {
+    if (jumpedFar && Live(nearestBeacon) && ftSender && !afterDeath) {
         net::Log("beacon: fast-travel notify %.0fs ago",
                  net::Now() - g_ftNotifyAt < 1.0e8 ? net::Now() - g_ftNotifyAt : -1.0);
         s_ftUntil = nowW + 3.0;
         s_ftTail = net::Tail(nearestBeacon);
-        net::Log("beacon: host fast-travel landing at %s", s_ftTail.c_str());
+        net::Log("beacon: %s fast-travel landing at %s", state().local.role.c_str(), s_ftTail.c_str());
     }
     if (nowW < s_ftUntil && !s_ftTail.empty()) {
         if (UObject* ft = FindBeaconByTail(s_ftTail)) {
             activeBeacon = ft;
             newState = 3;
+        }
+    }
+
+    // [R12-BEACONLIT] lit transition on the beacon we stand at (within 600 uu)
+    static int s_litOff = -1;
+    if (s_litOff < 0) s_litOff = net::FileExists("BEACONLIT_OFF.txt") ? 1 : 0;
+    if (!s_litOff) {
+        UObject* watch = (Live(nearestBeacon) && nearestDist < 600.0) ? nearestBeacon : nullptr;
+        const std::string wt = watch ? net::Tail(watch) : "";
+        if (wt != g_litWatchTail) {
+            g_litWatchTail = wt;
+            g_litWatchCleansed = watch ? BeaconBool(watch, "IsCleansed") : -1;
+            g_litWatchUnlocked = watch ? BeaconBool(watch, "GetIsUnlocked") : -1;
+            if (watch) {
+                net::Log("beacon: at %s cleansed=%d unlocked=%d", wt.c_str(), g_litWatchCleansed,
+                         g_litWatchUnlocked);
+            }
+        } else if (watch) {
+            const int c = BeaconBool(watch, "IsCleansed");
+            const int u = BeaconBool(watch, "GetIsUnlocked");
+            if ((c == 1 && g_litWatchCleansed == 0) || (u == 1 && g_litWatchUnlocked == 0)) {
+                g_litUntil = nowW + 3.0;
+                g_litTail = wt;
+                ++g_bcLitSent;
+                net::Log("beacon: lit locally %s (cleansed %d->%d unlocked %d->%d) -> peer",
+                         wt.c_str(), g_litWatchCleansed, c, g_litWatchUnlocked, u);
+            }
+            if (c >= 0) g_litWatchCleansed = c;
+            if (u >= 0) g_litWatchUnlocked = u;
+        }
+        if (nowW < g_litUntil && !g_litTail.empty() && newState != 1 && newState != 3) {
+            if (UObject* lb = FindBeaconByTail(g_litTail)) {
+                activeBeacon = lb;
+                newState = 2;
+            }
         }
     }
 
@@ -242,19 +306,41 @@ void ApplyPeerBeacon(int seq, const std::string& tail, int st) {
     if (!Live(b)) return;
 
     if (st == 2) {
-        // Peer cleansed/unlocked this beacon -> cleanse locally if not already enabled
-        if (!ue::GetBool(b, "bIsEnabled")) {
+        // Peer lit this beacon -> light it here with the game's own functions, each only
+        // when the game says it is not done yet [R12-BEACONLIT] (bIsEnabled is not the
+        // lit flag: it stayed 0 on a beacon the guest had just lit).
+        const int unlocked = BeaconBool(b, "GetIsUnlocked");
+        if (unlocked == 0) {
+            if (UFunction* fn = ue::FindFunction(b, "SetUnlocked")) {
+                ue::Params p(fn);
+                p.Set<bool>("TriggerNotify", true);
+                ue::Call(b, fn, p.data());
+                ++g_bcUnlockSynced;
+                net::Log("beacon: synced SetUnlocked(true) on %s -> unlocked=%d", tail.c_str(),
+                         BeaconBool(b, "GetIsUnlocked"));
+            }
+        }
+        const int cleansed = BeaconBool(b, "IsCleansed");
+        if (cleansed == 0) {
             if (UFunction* fn = ue::FindFunction(b, "Cleanse")) {
                 ue::Params p(fn);
                 ue::Call(b, fn, p.data());
                 ++g_bcCleansedSynced;
-                net::Log("beacon: synced Cleanse() on %s", tail.c_str());
+                net::Log("beacon: synced Cleanse() on %s -> cleansed=%d", tail.c_str(),
+                         BeaconBool(b, "IsCleansed"));
             }
         }
-    } else if (st == 3 && state().local.role == "guest") {
-        // Host fast-traveled to this beacon -> follow host
+        if (unlocked != 0 && cleansed != 0) {
+            net::Log("beacon: peer lit %s -- already lit here (unlocked=%d cleansed=%d)", tail.c_str(),
+                     unlocked, cleansed);
+        }
+    } else if (st == 3 && (state().local.role == "guest" || !net::FileExists("GUESTFT_OFF.txt"))) {
+        // Peer fast-traveled to this beacon -> follow it [R13-GUESTFT: both directions]
         UObject* pawn = net::Pawn();
-        if (Live(pawn)) {
+        const DeathState& ds = state().death;
+        if (Live(pawn) && (ds.pending || ds.selfAlive == 0)) {
+            net::Log("beacon: peer fast-travel to %s while we are dead -- no follow", tail.c_str());
+        } else if (Live(pawn)) {
             const Vec3 dst = net::Loc(b);
             if (Dist(net::Loc(pawn), dst) > 1500.0) {
                 // [R11-FT] the `tp` primitive, not a bare K2_TeleportTo: it hovers the pawn
@@ -262,7 +348,7 @@ void ApplyPeerBeacon(int seq, const std::string& tail, int st) {
                 // beacon drops the guest through the world).
                 puppet::StartTp(pawn, dst.X, dst.Y, dst.Z + 120.0);
                 ++g_bcFollowCount;
-                net::Log("beacon: followed host fast-travel to %s (%.0f %.0f %.0f)", tail.c_str(),
+                net::Log("beacon: followed peer fast-travel to %s (%.0f %.0f %.0f)", tail.c_str(),
                          dst.X, dst.Y, dst.Z);
             }
         }
@@ -426,9 +512,9 @@ void OnPeerLine(const std::string& line) {
 }
 
 std::string Status() {
-    return net::Fmt("bscale=%s bc:%d/%d cin:%d/%d scaled:%d active:%d tkt:%d\n",
+    return net::Fmt("bscale=%s bc:%d/%d lit:%d unl:%d cin:%d/%d scaled:%d active:%d tkt:%d\n",
                     state().toggles.beaconScale ? "on" : "off",
-                    g_bcCleansedSynced, g_bcFollowCount,
+                    g_bcCleansedSynced, g_bcFollowCount, g_bcLitSent, g_bcUnlockSynced,
                     g_cinReplayed, g_cinSkipped,
                     g_scaledCount, (int)g_scaled.size(), g_ticketsBoosted ? 1 : 0);
 }
