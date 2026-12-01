@@ -2321,6 +2321,7 @@ void Tick30();
 void Tick2();
 void Reset();
 bool IsOpen();
+void Toggle();
 } // namespace menu
 
 namespace beacon_scale {

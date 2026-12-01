@@ -3341,6 +3341,22 @@ void RunCommands() {
             area::InputList(rest);
         } else if (cmd == "inject") {
             area::Inject(rest);
+        } else if (cmd == "f9toggle") {
+            menu::Toggle();
+        } else if (cmd == "manualcontinue") {
+            // Lab helper: invoke WBP_MainMenu_C.ContinueGame() without AUTO_CONTINUE.txt
+            // so Boot() must detect the player pawn itself (testing [R13-MENUFIX]).
+            for (ue::UObject* w : ue::FindAllOf("WBP_MainMenu_C")) {
+                if (!Valid(w)) continue;
+                std::string fn = FullName(w);
+                if (fn.find("Default__") != std::string::npos) continue;
+                if (ue::UFunction* f = ue::FindFunction(w, "ContinueGame")) {
+                    ue::Params p(f);
+                    const bool ok = ue::Call(w, f, p.data());
+                    Log("manualcontinue: %s.ContinueGame() ok=%d", fn.c_str(), ok ? 1 : 0);
+                    break;
+                }
+            }
         } else if (cmd == "labgod") {
             area::LabGod(rest);
         } else if (cmd == "labhold") {
@@ -3600,6 +3616,9 @@ void Loop2(double /*dt*/) {
     // outside the phase machine, and a local hold must not stop the sampling.
     RunGuardStep("money", false, false, []() { money::Tick2(); });
     // [R8-MONEY] end
+    // [R13-MENUFIX] the F9 menu's HUD hook (menu::Tick2) runs before the Sync gate:
+    // it used to be installed only once in-game, so F9 on the title screen drew nothing.
+    RunGuardStep("menu2", false, false, []() { menu::Tick2(); });
 
     if (!InSync()) return;
 
@@ -3637,7 +3656,6 @@ void Loop2(double /*dt*/) {
     RunGuardStep("wall", true, true, []() { wall::Tick2(); });
     RunGuardStep("hithook", false, false, []() { hithook::Tick2(); });
     RunGuardStep("pplus", true, true, []() { puppet_plus::Tick2(); });
-    RunGuardStep("menu2", false, false, []() { menu::Tick2(); });
     RunGuardStep("bscale", true, true, []() { beacon_scale::Tick2(); });
     RunGuardStep("fx2", false, false, []() { fx_grabs::Tick2(); });
     RunGuardStep("partb", true, true, []() { partb::Tick2(); });

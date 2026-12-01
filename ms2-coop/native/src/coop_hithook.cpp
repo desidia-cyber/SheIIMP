@@ -793,6 +793,13 @@ bool ReactByPayload(UObject* target, const OutHit& h) {
     int32_t pOff = ue::PropOffset(dup, "PoiseDamage");
     if (pOff < 0) pOff = kOffPoiseDamage;
     ue::WriteMem(reinterpret_cast<uint8_t*>(dup) + pOff, &poiseF, sizeof(poiseF));
+    // [R14-POSTURE] forward BreakDamage too so remote hits build posture/break meter
+    if (!net::FileExists("POSTURE_OFF.txt")) {
+        float brkF = (float)h.brk;
+        int32_t bOff = ue::PropOffset(dup, "BreakDamage");
+        if (bOff < 0) bOff = kOffBreakDamage;
+        ue::WriteMem(reinterpret_cast<uint8_t*>(dup) + bOff, &brkF, sizeof(brkF));
+    }
     if (!h.react.empty()) {
         ue::FName rn = ue::MakeName(h.react.c_str());
         int32_t rOff = ue::PropOffset(dup, "ReactionTag");
@@ -900,8 +907,8 @@ bool ApplyRemoteHit(const OutHit& h) {
     if (ok) ++g_reactOk;
     ++g_appliedCount;
     if (g_appliedCount <= 40) {
-        net::Log("hithook: remote hit seq=%d target=%s react=%s pcls=%s poise=%.1f dir=%d mode=%d ok=%d",
-                 h.seq, h.targetKey.c_str(), h.react.c_str(), h.pcls.c_str(), h.poise, h.dir,
+        net::Log("hithook: remote hit seq=%d target=%s react=%s pcls=%s poise=%.1f brk=%.1f dir=%d mode=%d ok=%d",
+                 h.seq, h.targetKey.c_str(), h.react.c_str(), h.pcls.c_str(), h.poise, h.brk, h.dir,
                  g_reactMode, ok ? 1 : 0);
         QueueLook(target, h.targetKey, "rx", g_reactMode);
         if (!g_looks.empty() && g_looks.back().target == target) g_looks.back().before = montBefore;

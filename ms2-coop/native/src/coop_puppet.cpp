@@ -815,19 +815,28 @@ void Boot() {
                 break;
             }
         }
-        if (Valid(w) && !state().toggles.autoContinue) {
+        if (!state().toggles.autoContinue) {
             // Normal play: the player picks Continue / Load themselves.  Stay in
             // Phase::Menu (the title CO-OP button needs it) until their character
             // is the pawn, then hand over to the World wait.
+            // [R13-MENUFIX] The pawn check runs even when WBP_MainMenu_C is gone:
+            // loading a save destroys the menu widget, and the old nesting kept
+            // Boot() in Phase::Menu for the full kMenuTimeout (300 s).
             static bool s_noted = false;
-            if (!s_noted) {
+            if (Valid(w) && !s_noted) {
                 s_noted = true;
                 net::Log("menu ready after %ds -- waiting for the player to start the game "
                          "(AUTO_CONTINUE.txt in the coop dir makes the mod press Continue)", pts);
             }
             ue::UObject* pawn = net::Pawn();
-            if (Valid(pawn) && net::FullName(pawn).find(kPlayerCharClass) != std::string::npos)
+            if (Valid(pawn) && net::FullName(pawn).find(kPlayerCharClass) != std::string::npos) {
                 net::EnterPhase(Phase::World);
+                return;
+            }
+            // Still on the title screen: no timeout, the player may sit there.
+            if (Valid(w)) return;
+            // No menu widget and no player character (a save is loading): fall
+            // through to the timeout and the diagnostic log below, as before.
         } else if (Valid(w)) {
             net::Log("menu ready after %ds", pts);
             // [R13-SAVESLOT] lab only: the rig's two clients share one save folder, so
@@ -852,7 +861,9 @@ void Boot() {
             const bool ok = CallNoArg(w, "ContinueGame");
             net::Log("ContinueGame ok=%s", ok ? "true" : "false");
             net::EnterPhase(Phase::World);
-        } else if (pt > kMenuTimeout) {
+            return;
+        }
+        if (pt > kMenuTimeout) {
             net::Log("boot: menu timeout");
             net::EnterPhase(Phase::World); // still try
         } else if (pts - P().phaseNoted >= 20) {

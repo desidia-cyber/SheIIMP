@@ -1301,6 +1301,256 @@ bool OnCommand(const std::string& cmd, const std::string& rest) {
         return true;
     }
 
+    if (sub == "finalboss_status") {
+        int cIdx = 0;
+        for (UObject* c : ue::FindAllOf("BPSO_FC_CorruptionCore_C")) {
+            if (!Live(c)) continue;
+            net::Log("partbtest fb_status: core[%d] Cleansed=%d (%s)", cIdx++,
+                     ue::GetBool(c, "Cleansed") ? 1 : 0, net::Tail(c).c_str());
+        }
+        for (UObject* f : ue::FindAllOf("BPSO_FC_FinalBossManager_C")) {
+            if (!Live(f)) continue;
+            int32_t cc = 0, tot = 0;
+            ue::Get<int32_t>(f, "ClensedCores", cc);
+            ue::Get<int32_t>(f, "TotalCoresNeeded", tot);
+            net::Log("partbtest fb_status: fbm ClensedCores=%d/%d AllCleansed=%d EndStranding=%d (%s)",
+                     (int)cc, (int)tot,
+                     ue::GetBool(f, "AllCorruptionCoresClensed") ? 1 : 0,
+                     ue::GetBool(f, "EndStrandingCompleted") ? 1 : 0,
+                     net::Tail(f).c_str());
+        }
+        for (UObject* tr : ue::FindAllOf("BPSO_FC_TarRoots_C")) {
+            if (!Live(tr)) continue;
+            net::Log("partbtest fb_status: tarroots T1=%d T2=%d T3=%d Center=%d",
+                     ue::GetBool(tr, "T1Cleansed") ? 1 : 0,
+                     ue::GetBool(tr, "T2Cleansed") ? 1 : 0,
+                     ue::GetBool(tr, "T3Clensed") ? 1 : 0,
+                     ue::GetBool(tr, "CenterClensed") ? 1 : 0);
+        }
+        int fbCount = 0;
+        for (UObject* fb : ue::FindAllOf("BP_FinalBoss_C")) {
+            if (!Live(fb)) continue;
+            bool dead = false;
+            const double hp = combat::HealthNorm(fb, &dead);
+            const Vec3 p = net::Loc(fb);
+            net::Log("partbtest fb_status: BP_FinalBoss_C[%d] %s hp=%.3f dead=%d at (%.0f %.0f %.0f)",
+                     fbCount++, net::Tail(fb).c_str(), hp, dead ? 1 : 0, p.X, p.Y, p.Z);
+        }
+        if (fbCount == 0) net::Log("partbtest fb_status: 0 BP_FinalBoss_C live");
+        return true;
+    }
+
+    if (sub == "cleanse_cores") {
+        int nCores = 0;
+        for (UObject* core : ue::FindAllOf("BP_FC_CorruptionCore_C")) {
+            if (!Live(core)) continue;
+            uint8_t id = 0;
+            ue::Get<uint8_t>(core, "FinalCoreIndetifier", id);
+            bool okTrig = false;
+            if (UFunction* fn = ue::FindFunction(core, "TriggerClense")) {
+                ue::Params p(fn);
+                okTrig = ue::Call(core, fn, p.data());
+            }
+            UObject* so = nullptr;
+            if (ue::Get<UObject*>(core, "As_BPSO_FC_Corruption_Core", so) && Live(so)) {
+                ue::SetBool(so, "Cleansed", true);
+            }
+            net::Log("partbtest cleanse_cores: core[%d] id=%d TriggerClense=%d soCleansed=%d (%s)",
+                     nCores++, (int)id, okTrig ? 1 : 0,
+                     (Live(so) && ue::GetBool(so, "Cleansed")) ? 1 : 0,
+                     net::Tail(core).c_str());
+        }
+        for (UObject* so : ue::FindAllOf("BPSO_FC_CorruptionCore_C")) {
+            if (!Live(so)) continue;
+            ue::SetBool(so, "Cleansed", true);
+        }
+        for (UObject* tr : ue::FindAllOf("BPSO_FC_TarRoots_C")) {
+            if (!Live(tr)) continue;
+            ue::SetBool(tr, "T1Cleansed", true);
+            ue::SetBool(tr, "T2Cleansed", true);
+            ue::SetBool(tr, "T3Clensed", true);
+            ue::SetBool(tr, "CenterClensed", true);
+        }
+        for (UObject* fbm : ue::FindAllOf("BP_LevelScript_FinalBossManager_C")) {
+            if (!Live(fbm)) continue;
+            UObject* so = nullptr;
+            if (ue::Get<UObject*>(fbm, "As_BPSO_FC_Final_Boss_Manager", so) && Live(so)) {
+                ue::Set<int32_t>(so, "ClensedCores", 3);
+                ue::SetBool(so, "AllCorruptionCoresClensed", true);
+            }
+            bool okFinal = false, okSave = false, okDestroy = false;
+            if (UFunction* fn = ue::FindFunction(fbm, "FinalCoreCollected")) {
+                ue::Params p(fn);
+                okFinal = ue::Call(fbm, fn, p.data());
+            }
+            if (UFunction* fn = ue::FindFunction(fbm, "DestroyAllCorruption")) {
+                ue::Params p(fn);
+                okDestroy = ue::Call(fbm, fn, p.data());
+            }
+            if (UFunction* fn = ue::FindFunction(fbm, "SaveStateHandler")) {
+                ue::Params p(fn);
+                okSave = ue::Call(fbm, fn, p.data());
+            }
+            net::Log("partbtest cleanse_cores: fbm FinalCoreCollected=%d DestroyAllCorruption=%d SaveStateHandler=%d",
+                     okFinal ? 1 : 0, okDestroy ? 1 : 0, okSave ? 1 : 0);
+        }
+        return true;
+    }
+
+    if (sub == "bosslive_scan" || sub.rfind("bosslive_tp ", 0) == 0 ||
+        sub.rfind("bosslive_flip ", 0) == 0) {
+        struct BossLiveTarget {
+            const char* tag;
+            const char* bpso;
+            const char* field;
+        };
+        static const BossLiveTarget kTargets[] = {
+            {"bossgate",   "BPSO_BossGate_C",             "Unlocked"},
+            {"targate",    "BPSO_TarGate_C",              "GateClensed"},
+            {"beacon",     "BPSO_LandingArea_Boss_C",     "BeaconRisen?"},
+            {"evilstatue", "BPSO_EvilStatue_C",           "Cleansed"},
+            {"grishacage", "BPSO_GrishaCage_C",           "CageOpened"},
+            {"shepherd",   "BPSO_ShepherdSheepGate_C",    "GateOpened"},
+            {"chalice",    "BPSO_SlayerDungeonChalice_C", "SealBroken"},
+            {"gate",       "BPSO_Gate_C",                 "GateOpened"},
+        };
+        auto getOwner = [](UObject* so) -> UObject* {
+            if (!Live(so)) return nullptr;
+            UFunction* fn = ue::FindFunction(so, "GetOwningActor");
+            if (!fn) return nullptr;
+            ue::Params p(fn);
+            if (!ue::Call(so, fn, p.data())) return nullptr;
+            UObject* a = p.Get<UObject*>("ReturnValue");
+            return Live(a) ? a : nullptr;
+        };
+
+        if (sub == "bosslive_scan") {
+            const Vec3 me = Live(net::Pawn()) ? net::Loc(net::Pawn()) : Vec3{};
+            for (const auto& t : kTargets) {
+                int total = 0, nFalse = 0;
+                for (UObject* so : ue::FindAllOf(t.bpso)) {
+                    if (!Live(so)) continue;
+                    UObject* ow = getOwner(so);
+                    if (!ow) continue;
+                    total++;
+                    const bool val = ue::GetBool(so, t.field);
+                    if (!val) {
+                        nFalse++;
+                        if (nFalse <= 4) {
+                            const Vec3 loc = net::Loc(ow);
+                            const double dist = std::sqrt((loc.X - me.X) * (loc.X - me.X) +
+                                                          (loc.Y - me.Y) * (loc.Y - me.Y) +
+                                                          (loc.Z - me.Z) * (loc.Z - me.Z));
+                            net::Log("partbtest bosslive_scan: [%s] %s (%s) %s=0 at (%.0f %.0f %.0f) dist=%.0f",
+                                     t.tag, ue::GetClassName(ow).c_str(), net::Tail(ow).c_str(),
+                                     t.field, loc.X, loc.Y, loc.Z, dist);
+                        }
+                    }
+                }
+                net::Log("partbtest bosslive_scan: summary [%s] total=%d false=%d", t.tag, total, nFalse);
+            }
+            return true;
+        }
+
+        const bool isTp = (sub.rfind("bosslive_tp ", 0) == 0);
+        const std::string wantTag = sub.substr(isTp ? 12 : 14);
+        const BossLiveTarget* sel = nullptr;
+        for (const auto& t : kTargets) {
+            if (wantTag == t.tag) { sel = &t; break; }
+        }
+        if (!sel) {
+            net::Log("partbtest bosslive: unknown tag '%s'", wantTag.c_str());
+            return true;
+        }
+
+        const Vec3 me = Live(net::Pawn()) ? net::Loc(net::Pawn()) : Vec3{};
+        UObject* bestSo = nullptr;
+        UObject* bestOw = nullptr;
+        double bestDist = 1e18;
+        for (UObject* so : ue::FindAllOf(sel->bpso)) {
+            if (!Live(so)) continue;
+            if (ue::GetBool(so, sel->field)) continue;
+            UObject* ow = getOwner(so);
+            if (!ow) continue;
+            const Vec3 loc = net::Loc(ow);
+            const double d = std::sqrt((loc.X - me.X) * (loc.X - me.X) +
+                                       (loc.Y - me.Y) * (loc.Y - me.Y) +
+                                       (loc.Z - me.Z) * (loc.Z - me.Z));
+            if (d < bestDist) {
+                bestDist = d;
+                bestSo = so;
+                bestOw = ow;
+            }
+        }
+        if (!bestSo || !bestOw) {
+            net::Log("partbtest bosslive: no false [%s] found", sel->tag);
+            return true;
+        }
+        const Vec3 loc = net::Loc(bestOw);
+        if (isTp) {
+            UObject* pawn = net::Pawn();
+            if (Live(pawn)) {
+                // Place player 500 uu back on -X (or slight offset for guest) and face the actor
+                Vec3 dst = {loc.X - 500.0, loc.Y + (state().local.role == "host" ? -90.0 : 90.0), loc.Z + 120.0};
+                if (UFunction* fnTp = ue::FindFunction(pawn, "K2_SetActorLocation")) {
+                    ue::Params p(fnTp);
+                    p.Set<Vec3>("NewLocation", dst);
+                    p.Set<bool>("bSweep", false);
+                    p.Set<bool>("bTeleport", true);
+                    ue::Call(pawn, fnTp, p.data());
+                }
+                const double dx = loc.X - dst.X, dy = loc.Y - dst.Y, dz = (loc.Z + 80.0) - dst.Z;
+                const double yaw = std::atan2(dy, dx) * (180.0 / 3.14159265358979323846);
+                const double horiz = std::sqrt(dx * dx + dy * dy);
+                const double pitch = std::atan2(dz, horiz) * (180.0 / 3.14159265358979323846);
+                UObject* pc = net::PC();
+                if (Live(pc)) {
+                    if (UFunction* fnRot = ue::FindFunction(pc, "SetControlRotation")) {
+                        struct Rot3 { double Pitch, Yaw, Roll; };
+                        ue::Params p(fnRot);
+                        p.Set<Rot3>("NewRotation", Rot3{pitch, yaw, 0.0});
+                        ue::Call(pc, fnRot, p.data());
+                    }
+                }
+            }
+            net::Log("partbtest bosslive_tp [%s]: %s (%s) at (%.0f %.0f %.0f)",
+                     sel->tag, ue::GetClassName(bestOw).c_str(), net::Tail(bestOw).c_str(),
+                     loc.X, loc.Y, loc.Z);
+            return true;
+        }
+
+        // bosslive_flip: flip save bool + trigger local visual on Host A (mimicking real unlock/cleanse)
+        if (!ue::SetBool(bestSo, sel->field, true) && wantTag == "beacon") {
+            const uint8_t one = 1;
+            ue::WriteMem(reinterpret_cast<uint8_t*>(bestSo) + 0x00B8, &one, 1);
+        }
+        if (wantTag == "bossgate") {
+            if (UFunction* f = ue::FindFunction(bestOw, "UpdateVisuals")) { ue::Params p(f); p.Set<bool>("Unlocked", true); ue::Call(bestOw, f, p.data()); }
+            if (UFunction* f = ue::FindFunction(bestOw, "UpdateCollisions")) { ue::Params p(f); p.Set<bool>("Unlocked", true); ue::Call(bestOw, f, p.data()); }
+            if (UFunction* f = ue::FindFunction(bestOw, "ClearCorruption")) { ue::Params p(f); ue::Call(bestOw, f, p.data()); }
+            if (UFunction* f = ue::FindFunction(bestOw, "CleanseTarGates")) { ue::Params p(f); ue::Call(bestOw, f, p.data()); }
+        } else if (wantTag == "targate") {
+            if (UFunction* f = ue::FindFunction(bestOw, "CleanseCorruptionActor")) { ue::Params p(f); ue::Call(bestOw, f, p.data()); }
+        } else if (wantTag == "beacon") {
+            if (UFunction* f = ue::FindFunction(bestOw, "InitRisenBeacon")) { ue::Params p(f); ue::Call(bestOw, f, p.data()); }
+            if (UFunction* f = ue::FindFunction(bestOw, "UpdateState")) { ue::Params p(f); ue::Call(bestOw, f, p.data()); }
+        } else if (wantTag == "evilstatue") {
+            if (UFunction* f = ue::FindFunction(bestOw, "CleansedBeginPlayCleanup")) { ue::Params p(f); ue::Call(bestOw, f, p.data()); }
+        } else if (wantTag == "grishacage") {
+            if (UFunction* f = ue::FindFunction(bestOw, "HandleCageOpen__Load_")) { ue::Params p(f); ue::Call(bestOw, f, p.data()); }
+        } else if (wantTag == "shepherd") {
+            if (UFunction* f = ue::FindFunction(bestOw, "StartDoorOpen")) { ue::Params p(f); ue::Call(bestOw, f, p.data()); }
+        } else if (wantTag == "chalice") {
+            if (UFunction* f = ue::FindFunction(bestOw, "ClearChains")) { ue::Params p(f); ue::Call(bestOw, f, p.data()); }
+            if (UFunction* f = ue::FindFunction(bestOw, "UnlockChalice")) { ue::Params p(f); ue::Call(bestOw, f, p.data()); }
+        } else if (wantTag == "gate") {
+            if (UFunction* f = ue::FindFunction(bestOw, "MoveLiftUP")) { ue::Params p(f); ue::Call(bestOw, f, p.data()); }
+        }
+        net::Log("partbtest bosslive_flip [%s]: flipped %s.%s=1 on %s (%s)",
+                 sel->tag, sel->bpso, sel->field, ue::GetClassName(bestOw).c_str(), net::Tail(bestOw).c_str());
+        return true;
+    }
+
     if (sub == "quest13") {
         UObject* ql = ue::FindFirstOf("BPC_QuestLogComponent_C");
         if (!Live(ql)) { net::Log("partbtest quest13: no BPC_QuestLogComponent_C"); return true; }
