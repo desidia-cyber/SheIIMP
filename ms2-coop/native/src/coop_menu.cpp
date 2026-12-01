@@ -26,6 +26,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cwchar>
 #include <string>
 
 namespace coop {
@@ -121,6 +122,121 @@ bool IsProcessForeground() {
     DWORD pid = 0;
     s_pid(hwnd, &pid);
     return pid == GetCurrentProcessId();
+}
+
+// ---------------------------------------------------------------------------
+// [R13-KEYLEAK] Keep the menu's keys away from the game.
+//
+// The menu polls GetAsyncKeyState, which never consumes anything, so every key
+// typed into the F9 menu (Enter, arrows, Esc, letters of a password) was also
+// delivered to the game.  On the title screen that drove the collapsed title
+// menu, and a player reported that after pressing Enter on F9 settings the game
+// stopped taking their controller until restart.  While the menu is open we now
+// subclass the game window and drop WM_KEYDOWN/WM_KEYUP/WM_CHAR, so UE never
+// sees those keys.  GetAsyncKeyState reads the hardware key state, not the
+// message queue, so the menu's own polling is unaffected.
+//
+// Rules: a key-up is dropped only when its key-down was dropped (a key held
+// from before F9, e.g. W, still gets its release); modifiers and WM_SYSKEY*
+// (Alt+Tab, Alt+F4) always pass.  user32 is looked up dynamically like the rest
+// of this file -- the proxy does not link user32.lib.
+// ---------------------------------------------------------------------------
+std::atomic<bool> g_filterKeys{false};
+bool g_swallowedDown[256] = {};
+HWND g_filterHwnd = nullptr;
+WNDPROC g_origWndProc = nullptr;
+
+struct User32Fns {
+    using CallWndProcFn = LRESULT (WINAPI *)(WNDPROC, HWND, UINT, WPARAM, LPARAM);
+    using SetLongPtrFn = LONG_PTR (WINAPI *)(HWND, int, LONG_PTR);
+    using GetFgFn = HWND (WINAPI *)();
+    using GetClassFn = int (WINAPI *)(HWND, LPWSTR, int);
+    CallWndProcFn callWndProc = nullptr;
+    SetLongPtrFn setLongPtr = nullptr;
+    GetFgFn getForeground = nullptr;
+    GetClassFn getClassName = nullptr;
+    bool ok = false;
+};
+
+const User32Fns& U32() {
+    static User32Fns s;
+    static bool s_tried = false;
+    if (!s_tried) {
+        s_tried = true;
+        HMODULE u32 = GetModuleHandleW(L"user32.dll");
+        if (!u32) u32 = LoadLibraryW(L"user32.dll");
+        if (u32) {
+            s.callWndProc = reinterpret_cast<User32Fns::CallWndProcFn>(GetProcAddress(u32, "CallWindowProcW"));
+            s.setLongPtr = reinterpret_cast<User32Fns::SetLongPtrFn>(GetProcAddress(u32, "SetWindowLongPtrW"));
+            s.getForeground = reinterpret_cast<User32Fns::GetFgFn>(GetProcAddress(u32, "GetForegroundWindow"));
+            s.getClassName = reinterpret_cast<User32Fns::GetClassFn>(GetProcAddress(u32, "GetClassNameW"));
+        }
+        s.ok = s.callWndProc && s.setLongPtr && s.getForeground && s.getClassName;
+    }
+    return s;
+}
+
+bool IsModifierVk(WPARAM vk) {
+    switch (vk) {
+        case VK_SHIFT: case VK_LSHIFT: case VK_RSHIFT:
+        case VK_CONTROL: case VK_LCONTROL: case VK_RCONTROL:
+        case VK_MENU: case VK_LMENU: case VK_RMENU:
+        case VK_LWIN: case VK_RWIN: case VK_CAPITAL:
+            return true;
+        default:
+            return false;
+    }
+}
+
+LRESULT CALLBACK MenuKeyFilterProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    const unsigned vk = (unsigned)wp & 255u;
+    switch (msg) {
+        case WM_KEYDOWN:
+            if (g_filterKeys.load(std::memory_order_relaxed) && !IsModifierVk(wp)) {
+                // bit 30 = key was already down: an auto-repeat.  Only a fresh press
+                // marks the key as ours, so a key held since before F9 keeps its release.
+                if ((lp & (1LL << 30)) == 0) g_swallowedDown[vk] = true;
+                return 0;
+            }
+            break;
+        case WM_KEYUP:
+            if (g_swallowedDown[vk]) {
+                g_swallowedDown[vk] = false;
+                return 0;
+            }
+            break;
+        case WM_CHAR:
+        case WM_DEADCHAR:
+            if (g_filterKeys.load(std::memory_order_relaxed)) return 0;
+            break;
+        default:
+            break;
+    }
+    return U32().callWndProc(g_origWndProc, hwnd, msg, wp, lp);
+}
+
+// Called from the menu tick while the game is foreground: subclass the game's
+// top-level UnrealWindow once (again only if UE recreated the window).
+void EnsureKeyFilter() {
+    const User32Fns& u = U32();
+    if (!u.ok) return;
+    HWND hwnd = u.getForeground();
+    if (!hwnd || hwnd == g_filterHwnd) return;
+    wchar_t cls[64] = {};
+    u.getClassName(hwnd, cls, 64);
+    if (std::wcscmp(cls, L"UnrealWindow") != 0) return;
+    WNDPROC prev = reinterpret_cast<WNDPROC>(
+        u.setLongPtr(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&MenuKeyFilterProc)));
+    if (!prev) {
+        net::Log("menu: key filter install FAILED (err %lu) -- F9 keys still reach the game",
+                 GetLastError());
+        return;
+    }
+    // Every UnrealWindow shares one class WndProc, so if UE ever recreates the
+    // window, the old one forwarding to the new g_origWndProc is still correct.
+    g_filterHwnd = hwnd;
+    g_origWndProc = prev;
+    net::Log("menu: key filter installed on game window %p", (void*)hwnd);
 }
 
 bool KeyJustPressed(int vk) {
@@ -854,7 +970,9 @@ void OnReceiveDrawHUD(UObject* hud, UFunction* fn, void* parms) {
 
 void Tick30() {
     if (!state().toggles.menuEnabled) return;
+    if (IsProcessForeground()) EnsureKeyFilter();
     HandleInput();
+    g_filterKeys.store(g_open, std::memory_order_relaxed);
 }
 
 void Tick2() {
@@ -874,6 +992,7 @@ void Tick2() {
 
 void Reset() {
     g_coopBtnShown = false;
+    g_filterKeys.store(g_open, std::memory_order_relaxed);
     SyncTitleMenuVisibility(false);
 }
 
@@ -881,6 +1000,7 @@ bool IsOpen() { return g_open; }
 
 void Toggle() {
     g_open = !g_open;
+    g_filterKeys.store(g_open, std::memory_order_relaxed);
     g_editing = false;
     SyncTitleMenuVisibility(g_open);
     net::Log("menu: F9 -> %s (HUD draws seen so far: %u)", g_open ? "open" : "closed", g_drawCount);
