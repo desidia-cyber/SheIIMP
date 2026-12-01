@@ -227,6 +227,26 @@ private:
     ue::Params* p_ = nullptr;
 };
 
+}  // namespace
+
+// [R13-SAVESLOT] lab verb: write the world save now (the rig's "quit" is a process
+// kill, so a save/relaunch test saves first, the way the pause-menu quit does).
+void LabSaveNow() {
+    ue::UObject* sub = ue::FindFirstOf("SpartaSaveSubSystem");
+    FnCall s(sub, "SaveToDisk");
+    bool ok = false;
+    if (s.ok()) {
+        s.Set<bool>("bSaveImmediately", true);
+        s.Set<bool>("bSaveAsync", false);
+        ok = s.Run();
+    }
+    FnCall gi(sub, "GetActiveSaveProfileSlotIndex");
+    const int slot = (gi.ok() && gi.Run()) ? gi.Get<int>("ReturnValue") : -1;
+    net::Log("[R13-SAVESLOT] savenow: SaveToDisk ok=%d slot=%d", ok ? 1 : 0, slot);
+}
+
+namespace {
+
 bool CallNoArg(ue::UObject* o, const char* name) {
     FnCall c(o, name);
     return c.ok() && c.Run();
@@ -810,6 +830,25 @@ void Boot() {
                 net::EnterPhase(Phase::World);
         } else if (Valid(w)) {
             net::Log("menu ready after %ds", pts);
+            // [R13-SAVESLOT] lab only: the rig's two clients share one save folder, so
+            // SAVESLOT.txt (a profile slot index) gives each its own WorldState_<n>.
+            // Without the file the active slot from the meta save is kept, as before.
+            std::string slotTxt;
+            if (net::ReadText("SAVESLOT.txt", &slotTxt) && !slotTxt.empty() &&
+                slotTxt[0] >= '0' && slotTxt[0] <= '9') {
+                const int slot = slotTxt[0] - '0';
+                ue::UObject* sub = ue::FindFirstOf("SpartaSaveSubSystem");
+                FnCall ch(sub, "ChangeActiveSaveProfileSlot");
+                bool okSlot = false;
+                if (ch.ok()) {
+                    ch.Set<int>("SlotIndex", slot);
+                    okSlot = ch.Run();
+                }
+                FnCall gi(sub, "GetActiveSaveProfileSlotIndex");
+                const int now = (gi.ok() && gi.Run()) ? gi.Get<int>("ReturnValue") : -1;
+                net::Log("[R13-SAVESLOT] ChangeActiveSaveProfileSlot(%d) ok=%d active=%d", slot,
+                         okSlot ? 1 : 0, now);
+            }
             const bool ok = CallNoArg(w, "ContinueGame");
             net::Log("ContinueGame ok=%s", ok ? "true" : "false");
             net::EnterPhase(Phase::World);

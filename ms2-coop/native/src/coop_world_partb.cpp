@@ -134,6 +134,34 @@ bool OnResetForNewGamePlusPre(UObject*, UFunction*, void*) {
     return false;
 }
 
+// [R12-CINEPUPPET] BP_CinematicPlayer's trigger reads through a null (+0xa8) when an
+// actor that is not a real player walks in: rig r12_world1 faulted on the GUEST when
+// only the host stepped in, i.e. on the host's puppet (exe+0x5472dd2, swallowed).
+// The puppet must never start a boss intro here -- the guest gets the cinematic from
+// the cinematic sync -- so that overlap is skipped.  CINEPUPPET_OFF.txt disables it.
+int g_cinePuppetSkips = 0;
+int g_cineOverlapLogs = 0;
+bool OnCinematicTriggerPre(UObject* self, UFunction* fn, void* parms) {
+    if (!fn || !parms) return false;
+    const int32_t off = ue::PropOffsetStruct(reinterpret_cast<ue::UStruct*>(fn), "OtherActor");
+    if (off < 0) return false;
+    UObject* other = nullptr;
+    ue::ReadMem(reinterpret_cast<const uint8_t*>(parms) + off, &other, sizeof(other));
+    UObject* pup = puppet::Actor();
+    const bool isPuppet = other && pup && other == pup;
+    const bool skip = isPuppet && !net::FileExists("CINEPUPPET_OFF.txt");
+    if (skip) ++g_cinePuppetSkips;
+    if (g_cineOverlapLogs < 30) {
+        ++g_cineOverlapLogs;
+        net::Log("partb: cinematic trigger %s overlapped by %s %s%s", net::Tail(self).c_str(),
+                 Live(other) ? ue::GetClassName(other).c_str() : "<null>",
+                 isPuppet ? "(the partner's puppet)" : (other == net::Pawn() ? "(our pawn)" : ""),
+                 skip ? " -- skipped" : "");
+    }
+    return skip;
+}
+bool g_cineHooked = false;
+
 // ---------------------------------------------------------------------------
 // 1. Boss arena entry & quirks
 // ---------------------------------------------------------------------------
@@ -273,6 +301,8 @@ void ApplyPeerDungeonVariant(const std::string& selTail, const std::string& evPa
         if (sp != std::string::npos) curPath.erase(0, sp + 1);
         if (curPath == evPath) {
             g_dngApplied.insert(key);
+            net::Log("partb: dungeon variant %s already matches the host (%s)", selTail.c_str(),
+                     evPath.c_str());
             return;
         }
         // Mismatched layout -> unload first
@@ -314,7 +344,15 @@ struct MoverSeen {
     bool moving = false;
     double echoUntil = 0.0; // a ride we started for the peer: do not send it back
     int echoDest = -1;
+    int rideDest = -1;      // [R12-LIFT] where the current ride is heading (grand elevators)
 };
+
+// [R12-LIFT] A grand elevator's GetLiftStateBool already reports the NEW end while
+// it rides (rig r12_world1: Snow AtOrigin 1 -> 0 at ride start, back to 1 at once
+// when re-pressed mid-ride), so for these the reading is the ride's destination.
+bool IsGrandElevator(UObject* mv) {
+    return ue::GetClassName(mv).rfind("BP_Grand_Elevator", 0) == 0;
+}
 std::unordered_map<std::string, MoverSeen> g_movers;
 std::unordered_map<std::string, double> g_bellEcho;   // [R11-BELL] tail -> replay echo window end
 int g_liftTx = 0, g_liftRx = 0, g_liftSkip = 0;
@@ -373,8 +411,24 @@ void SampleMovers(const Vec3& myLoc, double now) {
             net::Log("partb: lift %s starts but its resting end is unknown (top=%d) -- not sent",
                      tail.c_str(), top);
         }
+        if (moving && m.moving && m.rideDest >= 0 && top >= 0 && top != m.rideDest &&
+            IsGrandElevator(mv)) {
+            // [R12-LIFT] re-pressed mid-ride: the lift turned round
+            m.rideDest = top;
+            if (now < m.echoUntil && top == m.echoDest) {
+                net::Log("partb: lift %s turn-round (dest=%s) is the peer's own -- not sent back",
+                         tail.c_str(), top ? "top" : "bottom");
+            } else {
+                g_pzlQ.push_back(PzlEvent{g_nextPzlSeq++, tail, 4, top, now});
+                ++g_pzlTx;
+                ++g_liftTx;
+                net::Log("partb: lift %s turned round mid-ride -> %s (sent)", tail.c_str(),
+                         top ? "top" : "bottom");
+            }
+        }
         if (moving && !m.moving && m.restTop >= 0) {
             const int dest = m.restTop ? 0 : 1;
+            m.rideDest = dest;
             if (now < m.echoUntil && dest == m.echoDest) {
                 net::Log("partb: lift %s ride (dest=%s) is the peer's own -- not sent back",
                          tail.c_str(), dest ? "top" : "bottom");
@@ -387,6 +441,7 @@ void SampleMovers(const Vec3& myLoc, double now) {
             }
         }
         m.moving = moving;
+        if (!moving) m.rideDest = -1;
         if (!moving && top >= 0) m.restTop = top;
     });
 }
@@ -409,7 +464,10 @@ void ApplyPeerMover(const std::string& tail, bool wantTop) {
     }
     const bool moving = ue::GetBool(hit, "IsMoving");
     const int top = MoverTop(hit);
-    if (moving || top == (wantTop ? 1 : 0)) {
+    // [R12-LIFT] a grand elevator riding the other way: the peer turned it round
+    // mid-ride, and TriggerLift() (a toggle) turns ours round too.
+    const bool turnRound = moving && top >= 0 && top != (wantTop ? 1 : 0) && IsGrandElevator(hit);
+    if (!turnRound && (moving || top == (wantTop ? 1 : 0))) {
         ++g_liftSkip;
         net::Log("partb: peer lift %s -> %s: already %s", tail.c_str(), wantTop ? "top" : "bottom",
                  moving ? "moving" : "there");
@@ -452,9 +510,16 @@ void SamplePuzzlesAndSpawners() {
     const double now = Mono();
 
     // Non-proximity BP_Spawner_C horde packs near local player
+    // [R12-SPAWNRANGE] a boss arena's spawner can sit well away from its intro trigger:
+    // the HeadBoss spawner was ~4000 uu from the host when the intro spawned it, so the
+    // 3500 uu window never saw it and the guest had no boss (r12_arena1).  15000 uu covers
+    // an arena.  Kill switch SPAWNRANGE_OFF.txt restores 3500.
+    static int rangeOff = -1;
+    if (rangeOff < 0) rangeOff = net::FileExists("SPAWNRANGE_OFF.txt") ? 1 : 0;
+    const double spawnRange = rangeOff ? 3500.0 : 15000.0;
     for (UObject* sp : ue::FindAllOf("BP_Spawner_C")) {
         if (!Live(sp)) continue;
-        if (Dist(myLoc, net::Loc(sp)) > 3500.0) continue;
+        if (Dist(myLoc, net::Loc(sp)) > spawnRange) continue;
         const std::string tail = net::Tail(sp);
         if (tail.empty()) continue;
         // Skip proximity spawners (already handled by coop_combat + coop_farenemy)
@@ -539,7 +604,14 @@ void SamplePuzzlesAndSpawners() {
 
     // Bell bridge activators (BP_BellBridgeActivator_C.BellMoving -> MoveBellToOneSide)
     for (UObject* bb : ue::FindAllOf("BP_BellBridgeActivator_C")) {
-        if (!Live(bb) || Dist(myLoc, net::Loc(bb)) > 4500.0) continue;
+        if (!Live(bb)) continue;
+        {
+            // [R12-BELL] horizontal 10000 like the lifts: a bell can be hit by a shot from
+            // range, and rig r12_world1 had a pawn 4 870 away whose ring was never sent
+            const Vec3 at = net::Loc(bb);
+            const double dx = at.X - myLoc.X, dy = at.Y - myLoc.Y;
+            if (dx * dx + dy * dy > 10000.0 * 10000.0) continue;
+        }
         const std::string tail = net::Tail(bb);
         if (tail.empty()) continue;
         int val = ue::GetBool(bb, "BellMoving") ? 1 : 0;
@@ -747,6 +819,12 @@ void SampleLocalAbilities() {
             g_ngpHooked = true;
             net::Log("partb: hooked S_ResetForNewGamePlus (NG+ co-op veto guard)");
         }
+    }
+    if (!g_cineHooked) {
+        g_cineHooked = ue::HookPreSkipName(
+            "BndEvt__BP_CinematicPlayer_TriggerArea_K2Node_ComponentBoundEvent_0_"
+            "ComponentBeginOverlapSignature__DelegateSignature", &OnCinematicTriggerPre);
+        if (g_cineHooked) net::Log("partb: hooked BP_CinematicPlayer trigger overlap (puppet guard)");
     }
 
     // S9: Read equipped Seal item def from PlayerController::GetActiveSealItemDef
@@ -1077,6 +1155,24 @@ bool OnCommand(const std::string& cmd, const std::string& rest) {
         return true;
     }
 
+    // [R13-DNGLAB] partbtest sels -- every live dungeon selector, its load state and the
+    // event (layout) it loaded, so the rig can compare host and guest line by line.
+    if (sub == "sels") {
+        int n = 0;
+        for (UObject* sel : ue::FindAllOf("BP_LevelInstanceSelector_C")) {
+            if (!Live(sel)) continue;
+            ++n;
+            UObject* ev = nullptr;
+            std::string evPath = "-";
+            if (ue::Get<UObject*>(sel, "LastEventLoaded", ev) && Live(ev)) evPath = ue::GetName(ev);
+            const Vec3 p = net::Loc(sel);
+            net::Log("partbtest sels: %s cls=%s loaded=%d event=%s at (%.0f %.0f %.0f)",
+                     net::Tail(sel).c_str(), ue::GetClassName(sel).c_str(),
+                     ue::GetBool(sel, "bIsLevelLoaded") ? 1 : 0, evPath.c_str(), p.X, p.Y, p.Z);
+        }
+        net::Log("partbtest sels: %d live selector(s), synced=%d", n, g_dngSynced);
+        return true;
+    }
     if (sub == "thestus") {
         auto ths = ue::FindAllOf("BP_DayNight_Interaction_Thestus_C");
         if (ths.empty()) {
