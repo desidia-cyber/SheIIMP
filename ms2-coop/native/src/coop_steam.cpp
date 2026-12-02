@@ -326,6 +326,162 @@ std::thread     g_worker;
 std::atomic<HMODULE> g_steamMod{nullptr};
 std::atomic<bool>    g_steamWeStarted{false};
 
+// ---------------------------------------------------------------------------
+// [R13-XINPUT] Protect working native XInput controllers from late Steam
+// GameOverlayRenderer64.dll hooks when SteamAPI_Init runs mid-session (e.g.
+// clicking Host/Join in the F9 menu with Spacewar AppID 480).  Spacewar has
+// Native Steam Input enabled by default, so GameOverlayRenderer64.dll's inline
+// hooks on xinput1_4.dll hide physical XInput controllers and make
+// XInputGetState return ERROR_DEVICE_NOT_CONNECTED.
+// ---------------------------------------------------------------------------
+struct XInputPrologue {
+    void*       addr = nullptr;
+    uint8_t     orig[32] = {};
+    const char* dllName = "";
+    const char* fnName = "";
+};
+
+struct XInputStateMini {
+    DWORD dwPacketNumber;
+    WORD  wButtons;
+    BYTE  bLeftTrigger;
+    BYTE  bRightTrigger;
+    SHORT sThumbLX, sThumbLY, sThumbRX, sThumbRY;
+};
+
+std::mutex                  g_xinputMu;
+std::vector<HMODULE>        g_xinputSnappedMods;
+std::vector<XInputPrologue> g_xinputPrologues;
+std::atomic<bool>           g_xinputHadPadBeforeSteam{false};
+std::atomic<bool>           g_steamInitAttempted{false};
+int                         g_xinputRestoreCount = 0;
+bool                        g_xinputLoggedNonPatchLoss = false;
+
+bool AnyXInputPadConnected() {
+    using Fn = DWORD (WINAPI *)(DWORD, XInputStateMini*);
+    static const wchar_t* const kDlls[] = {L"xinput1_4.dll", L"xinput1_3.dll", L"xinput9_1_0.dll"};
+    for (const wchar_t* dll : kDlls) {
+        HMODULE m = GetModuleHandleW(dll);
+        if (!m) continue;
+        auto fn = reinterpret_cast<Fn>(GetProcAddress(m, "XInputGetState"));
+        if (!fn) continue;
+        for (DWORD i = 0; i < 4; ++i) {
+            XInputStateMini st{};
+            if (fn(i, &st) == ERROR_SUCCESS) return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+void SnapshotXInputClean() {
+    if (g_steamInitAttempted.load(std::memory_order_acquire)) return;
+    if (GetModuleHandleW(L"GameOverlayRenderer64.dll") != nullptr) return;
+
+    if (!g_xinputHadPadBeforeSteam.load(std::memory_order_relaxed)) {
+        if (AnyXInputPadConnected()) {
+            g_xinputHadPadBeforeSteam.store(true, std::memory_order_release);
+        }
+    }
+
+    std::lock_guard<std::mutex> lk(g_xinputMu);
+    struct DllSpec { const wchar_t* wname; const char* aname; };
+    static const DllSpec kDlls[] = {
+        {L"xinput1_4.dll",   "xinput1_4.dll"},
+        {L"xinput1_3.dll",   "xinput1_3.dll"},
+        {L"xinput9_1_0.dll", "xinput9_1_0.dll"},
+    };
+    struct FnSpec { const char* exportArg; const char* label; };
+    static const FnSpec kFns[] = {
+        {"XInputGetState",                  "XInputGetState"},
+        {reinterpret_cast<const char*>(100),"XInputGetStateEx(#100)"},
+        {"XInputSetState",                  "XInputSetState"},
+        {"XInputGetCapabilities",           "XInputGetCapabilities"},
+        {reinterpret_cast<const char*>(108),"XInputGetCapabilitiesEx(#108)"},
+        {"XInputGetBatteryInformation",     "XInputGetBatteryInformation"},
+        {"XInputGetKeystroke",              "XInputGetKeystroke"},
+        {"XInputEnable",                    "XInputEnable"},
+        {"XInputGetAudioDeviceIds",         "XInputGetAudioDeviceIds"},
+        {"XInputGetDSoundAudioDeviceGuids", "XInputGetDSoundAudioDeviceGuids"},
+    };
+
+    for (const DllSpec& d : kDlls) {
+        HMODULE m = GetModuleHandleW(d.wname);
+        if (!m) continue;
+        bool seen = false;
+        for (HMODULE sm : g_xinputSnappedMods) {
+            if (sm == m) { seen = true; break; }
+        }
+        if (seen) continue;
+        g_xinputSnappedMods.push_back(m);
+
+        int added = 0;
+        for (const FnSpec& f : kFns) {
+            void* p = reinterpret_cast<void*>(GetProcAddress(m, f.exportArg));
+            if (!p) continue;
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (!VirtualQuery(p, &mbi, sizeof(mbi))) continue;
+            if (mbi.State != MEM_COMMIT) continue;
+            const uintptr_t end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+            if (reinterpret_cast<uintptr_t>(p) + 32 > end) continue;
+            XInputPrologue entry{};
+            entry.addr = p;
+            entry.dllName = d.aname;
+            entry.fnName = f.label;
+            std::memcpy(entry.orig, p, sizeof(entry.orig));
+            g_xinputPrologues.push_back(entry);
+            ++added;
+        }
+        if (added > 0) {
+            ms2::Logf("steam: [R13-XINPUT] snapshotted %d clean export(s) from %s (pad=%d)",
+                      added, d.aname, g_xinputHadPadBeforeSteam.load(std::memory_order_relaxed) ? 1 : 0);
+        }
+    }
+}
+
+void TickXInputGuardGameThread() {
+    if (!g_steamInitAttempted.load(std::memory_order_acquire)) {
+        SnapshotXInputClean();
+        return;
+    }
+    if (!g_xinputHadPadBeforeSteam.load(std::memory_order_acquire)) return;
+    if (AnyXInputPadConnected()) return;
+
+    std::lock_guard<std::mutex> lk(g_xinputMu);
+    int patched = 0;
+    for (const XInputPrologue& e : g_xinputPrologues) {
+        if (std::memcmp(e.addr, e.orig, sizeof(e.orig)) != 0) ++patched;
+    }
+    const bool hasOverlay = GetModuleHandleW(L"GameOverlayRenderer64.dll") != nullptr;
+    if (patched == 0) {
+        if (!g_xinputLoggedNonPatchLoss) {
+            g_xinputLoggedNonPatchLoss = true;
+            ms2::Logf("steam: [R13-XINPUT] pad lost after Steam init without inline XInput patch (overlay=%d snapped=%d)",
+                      hasOverlay ? 1 : 0, (int)g_xinputPrologues.size());
+        }
+        return;
+    }
+
+    int restored = 0;
+    for (const XInputPrologue& e : g_xinputPrologues) {
+        if (std::memcmp(e.addr, e.orig, sizeof(e.orig)) == 0) continue;
+        DWORD oldProt = 0;
+        if (VirtualProtect(e.addr, sizeof(e.orig), PAGE_EXECUTE_READWRITE, &oldProt)) {
+            std::memcpy(e.addr, e.orig, sizeof(e.orig));
+            DWORD tmp = 0;
+            VirtualProtect(e.addr, sizeof(e.orig), oldProt, &tmp);
+            FlushInstructionCache(GetCurrentProcess(), e.addr, sizeof(e.orig));
+            ++restored;
+        }
+    }
+    ++g_xinputRestoreCount;
+    const bool padNow = AnyXInputPadConnected();
+    if (g_xinputRestoreCount <= 5) {
+        ms2::Logf("steam: [R13-XINPUT] restored %d/%d Steam-hooked XInput export(s) (overlay=%d, try=%d) -> padNow=%d",
+                  restored, patched, hasOverlay ? 1 : 0, g_xinputRestoreCount, padNow ? 1 : 0);
+    }
+}
+
 // Lock-guarded packet queues exchanged with coop_net.cpp
 std::mutex              g_ioMu;
 std::deque<std::string> g_txQueue;
@@ -517,6 +673,12 @@ bool LoadSteamApi(int steamIdentity, SteamApi* out, std::string* err) {
     void* user = userG();
     bool weStarted = g_steamWeStarted.load(std::memory_order_acquire);
     if (!user) {
+        // [R13-XINPUT] Snapshot clean XInput prologues + pad presence right before
+        // SteamAPI_Init so GameOverlayRenderer64.dll's late XInput hooks can be
+        // rolled back on the game thread if they hide an already-working controller.
+        SnapshotXInputClean();
+        g_steamInitAttempted.store(true, std::memory_order_release);
+
         char appBuf[32];
         std::snprintf(appBuf, sizeof(appBuf), "%u", wantApp);
         SetEnvironmentVariableA("SteamAppId", appBuf);
@@ -1183,6 +1345,7 @@ bool GuardActive() { return g_guardOn.load(std::memory_order_acquire); }
 uint64_t GuardSkipped() { return g_guardSkipped.load(std::memory_order_relaxed); }
 
 void GuardTick() {
+    TickXInputGuardGameThread();
     if (g_guardDone || state().local.dir.empty()) return;
     if (!CoopFileExists("STEAMGUARD.txt") || CoopFileExists("STEAMGUARD_OFF.txt")) { g_guardDone = true; return; }
     HMODULE m = GetModuleHandleW(L"steam_api64.dll");
