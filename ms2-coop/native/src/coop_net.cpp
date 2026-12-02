@@ -1293,7 +1293,7 @@ bool FileExists(const std::string& name) {
 }
 
 // [R13-VERSION] the co-op version both partners must share (bump with the package).
-const char* const kModVersion = "1.1.6";
+const char* const kModVersion = "1.1.7";
 std::string g_verMismatch;
 std::string VersionMismatch() { return g_verMismatch; }
 
