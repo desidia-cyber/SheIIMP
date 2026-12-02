@@ -105,6 +105,36 @@ double g_lastDeathSeenAt = -1.0e9;
 unsigned g_lastDeathSerial = 0;
 bool g_ftHooked = false;
 
+// [R16-PORTAL] Bone portals (BP_STH_Entrance_Gate_C / GA_Traversal_BoneGate_Far_C),
+// STH dungeon/well teleports, end-of-dungeon teleporters, and one-way drops/dives.
+// Whenever a player completes a non-death portal/teleport jump (>2500 uu without a
+// nearby beacon, or >600 uu right after a portal/dive notify), broadcast raw (x,y,z)
+// on "ptp" so the partner follows via puppet::StartTp.  Kill switch: PORTALSYNC_OFF.txt.
+double g_portalNotifyAt = -1.0e9;
+bool   g_portalHooked = false;
+int    g_portalSeq = 0;
+int    g_lastPeerPortalSeq = 0;
+Vec3   g_portalDst = {0, 0, 0};
+double g_portalUntil = 0.0;
+double g_portalEchoUntil = 0.0;
+int    g_portalTx = 0;
+int    g_portalFollow = 0;
+
+bool OnPortalNotifyPre(UObject* self, UFunction*, void*) {
+    if (!self) return false;
+    const std::string cls = ue::GetClassName(self);
+    if (cls.find("Teleport") != std::string::npos ||
+        cls.find("STH_") != std::string::npos ||
+        cls.find("BoneGate") != std::string::npos ||
+        cls.find("Dive") != std::string::npos ||
+        cls.find("TombZone") != std::string::npos ||
+        cls.find("DungeonTransition") != std::string::npos) {
+        g_portalNotifyAt = net::Now();
+        net::Log("[R16-PORTAL] notify (%s)", cls.c_str());
+    }
+    return false;
+}
+
 bool OnFastTravelNotifyPre(UObject* self, UFunction*, void*) {
     if (self && ue::GetClassName(self).find("FastTravel") != std::string::npos) {
         g_ftNotifyAt = net::Now();
@@ -141,6 +171,14 @@ void SampleLocalBeacon() {
         g_ftHooked = ue::HookPreSkipName("OnFastTravelNotify", &OnFastTravelNotifyPre);
         if (g_ftHooked) net::Log("beacon: hooked OnFastTravelNotify");
     }
+    if (!g_portalHooked) {
+        g_portalHooked = true;
+        ue::HookPreSkipName("OnTeleportCompleted", &OnPortalNotifyPre);
+        ue::HookPreSkipName("OnTeleportComplete", &OnPortalNotifyPre);
+        ue::HookPreSkipName("OnTraversalEnd", &OnPortalNotifyPre);
+        ue::HookPreSkipName("OnTraversalCompleted", &OnPortalNotifyPre);
+        ue::HookPreSkipName("Teleport_Player", &OnPortalNotifyPre);
+    }
     {
         const DeathState& ds = state().death;
         if (ds.pending || ds.selfAlive == 0 || ds.serial != g_lastDeathSerial) g_lastDeathSeenAt = net::Now();
@@ -149,7 +187,9 @@ void SampleLocalBeacon() {
     UObject* pawn = net::Pawn();
     if (!Live(pawn)) return;
     const Vec3 myLoc = net::Loc(pawn);
-    const bool jumpedFar = g_hasPrevPawnLoc && Dist(myLoc, g_prevPawnLoc) > 2500.0;
+    const Vec3 prevLoc = g_prevPawnLoc;
+    const double jumpDist = g_hasPrevPawnLoc ? Dist(myLoc, prevLoc) : 0.0;
+    const bool jumpedFar = jumpDist > 2500.0;
     g_prevPawnLoc = myLoc;
     g_hasPrevPawnLoc = true;
 
@@ -202,6 +242,25 @@ void SampleLocalBeacon() {
         if (UObject* ft = FindBeaconByTail(s_ftTail)) {
             activeBeacon = ft;
             newState = 3;
+        }
+    }
+
+    // [R16-PORTAL] Bone portals, STH teleports, dungeon teleporters, one-way dives/drops
+    static int s_portalOff = -1;
+    if (s_portalOff < 0) s_portalOff = net::FileExists("PORTALSYNC_OFF.txt") ? 1 : 0;
+    if (!s_portalOff && ftSender && !afterDeath && nowW >= g_portalEchoUntil) {
+        const bool recentPortal = (net::Now() - g_portalNotifyAt) < 2.5;
+        const bool oneWayDrop = (prevLoc.Z - myLoc.Z) > 1200.0 && jumpDist > 1200.0;
+        const bool nonBeaconJump = jumpedFar && !Live(nearestBeacon);
+        const bool notifiedJump = recentPortal && jumpDist > 600.0 && !Live(nearestBeacon);
+        if (nonBeaconJump || notifiedJump || oneWayDrop) {
+            g_portalDst = myLoc;
+            g_portalUntil = nowW + 3.0;
+            ++g_portalSeq;
+            ++g_portalTx;
+            net::Log("[R16-PORTAL] %s portal/drop jump (d=%.0f dz=%.0f notify=%d) -> (%.0f %.0f %.0f)",
+                     state().local.role.c_str(), jumpDist, myLoc.Z - prevLoc.Z,
+                     recentPortal ? 1 : 0, myLoc.X, myLoc.Y, myLoc.Z);
         }
     }
 
@@ -355,6 +414,28 @@ void ApplyPeerBeacon(int seq, const std::string& tail, int st) {
     }
 }
 
+void ApplyPeerPortal(int seq, double x, double y, double z) {
+    if (seq <= g_lastPeerPortalSeq) return;
+    g_lastPeerPortalSeq = seq;
+    static int s_portalOff = -1;
+    if (s_portalOff < 0) s_portalOff = net::FileExists("PORTALSYNC_OFF.txt") ? 1 : 0;
+    if (s_portalOff) return;
+    UObject* pawn = net::Pawn();
+    const DeathState& ds = state().death;
+    if (!Live(pawn) || ds.pending || ds.selfAlive == 0) return;
+    const Vec3 cur = net::Loc(pawn);
+    const Vec3 dst = {x, y, z};
+    const double d = Dist(cur, dst);
+    const double dz = std::fabs(cur.Z - dst.Z);
+    if (d > 1500.0 || (d > 600.0 && dz > 400.0)) {
+        g_portalEchoUntil = static_cast<double>(net::Wall()) + 4.0;
+        puppet::StartTp(pawn, dst.X, dst.Y, dst.Z + 120.0);
+        ++g_portalFollow;
+        net::Log("[R16-PORTAL] followed peer portal/drop to (%.0f %.0f %.0f) from d=%.0f",
+                 dst.X, dst.Y, dst.Z, d);
+    }
+}
+
 void ApplyPeerCutscene(int seq, const std::string& tail, int active, int peerSkip) {
     if (seq <= g_lastPeerCinSeq) return;
     g_lastPeerCinSeq = seq;
@@ -453,12 +534,16 @@ void Tick2() {
 void PeerRestarted() {
     g_lastPeerBcSeq = 0;
     g_lastPeerCinSeq = 0;
+    g_lastPeerPortalSeq = 0;
 }
 
 void Reset() {
     g_bcTail.clear();
     g_bcState = 0;
     g_lastPeerBcSeq = 0;
+    g_portalUntil = 0.0;
+    g_portalEchoUntil = 0.0;
+    g_lastPeerPortalSeq = 0;
     g_cinTail.clear();
     g_cinActive = 0;
     g_cinSkipVote = 0;
@@ -476,6 +561,9 @@ void Serialize(std::string* out) {
     if (!out || !state().toggles.beaconScale) return;
     if (g_bcState != 0 && !g_bcTail.empty()) {
         *out += net::Fmt(",\"bc\":[%d,\"%s\",%d]", g_bcSeq, EscapeStr(g_bcTail).c_str(), g_bcState);
+    }
+    if (g_portalSeq > 0 && static_cast<double>(net::Wall()) < g_portalUntil) {
+        *out += net::Fmt(",\"ptp\":[%d,%.0f,%.0f,%.0f]", g_portalSeq, g_portalDst.X, g_portalDst.Y, g_portalDst.Z);
     }
     if (g_cinActive != 0 && !g_cinTail.empty()) {
         *out += net::Fmt(",\"cin\":[%d,\"%s\",%d,%d]", g_cinSeq, EscapeStr(g_cinTail).c_str(), g_cinActive, g_cinSkipVote);
@@ -497,6 +585,21 @@ void OnPeerLine(const std::string& line) {
         if (!cur.empty()) tok.push_back(cur);
         if (tok.size() >= 3) ApplyPeerBeacon(std::atoi(tok[0].c_str()), tok[1], std::atoi(tok[2].c_str()));
     }
+    if (net::Section(line, "ptp", &sec) && sec.size() > 4) {
+        std::vector<std::string> tok;
+        bool inQ = false; std::string cur;
+        for (char c : sec) {
+            if (c == '"') { inQ = !inQ; continue; }
+            if (!inQ && c == ',') { tok.push_back(cur); cur.clear(); continue; }
+            if (!inQ && (c == '[' || c == ']' || c == ' ')) continue;
+            cur.push_back(c);
+        }
+        if (!cur.empty()) tok.push_back(cur);
+        if (tok.size() >= 4) {
+            ApplyPeerPortal(std::atoi(tok[0].c_str()), std::strtod(tok[1].c_str(), nullptr),
+                            std::strtod(tok[2].c_str(), nullptr), std::strtod(tok[3].c_str(), nullptr));
+        }
+    }
     if (net::Section(line, "cin", &sec) && sec.size() > 4) {
         std::vector<std::string> tok;
         bool inQ = false; std::string cur;
@@ -512,9 +615,10 @@ void OnPeerLine(const std::string& line) {
 }
 
 std::string Status() {
-    return net::Fmt("bscale=%s bc:%d/%d lit:%d unl:%d cin:%d/%d scaled:%d active:%d tkt:%d\n",
+    return net::Fmt("bscale=%s bc:%d/%d lit:%d unl:%d ptp:%d/%d cin:%d/%d scaled:%d active:%d tkt:%d\n",
                     state().toggles.beaconScale ? "on" : "off",
                     g_bcCleansedSynced, g_bcFollowCount, g_bcLitSent, g_bcUnlockSynced,
+                    g_portalTx, g_portalFollow,
                     g_cinReplayed, g_cinSkipped,
                     g_scaledCount, (int)g_scaled.size(), g_ticketsBoosted ? 1 : 0);
 }
