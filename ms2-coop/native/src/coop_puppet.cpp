@@ -858,6 +858,23 @@ void Boot() {
                 net::Log("[R13-SAVESLOT] ChangeActiveSaveProfileSlot(%d) ok=%d active=%d", slot,
                          okSlot ? 1 : 0, now);
             }
+            std::string ngTxt;
+            if (net::ReadText("AUTO_NEWGAME.txt", &ngTxt)) {
+                int ngSlot = 0;
+                int ngSkip = 0;
+                std::sscanf(ngTxt.c_str(), "%d %d", &ngSlot, &ngSkip);
+                FnCall ng(w, "StartNewGame");
+                bool okNg = false;
+                if (ng.ok()) {
+                    ng.Set<int>("ActiveSlot", ngSlot);
+                    ng.Set<bool>("SkipPrologue", ngSkip != 0);
+                    okNg = ng.Run();
+                }
+                net::Log("[R16-NEWGAME] StartNewGame(slot=%d skip=%d) ok=%s",
+                         ngSlot, ngSkip, okNg ? "true" : "false");
+                net::EnterPhase(Phase::World);
+                return;
+            }
             const bool ok = CallNoArg(w, "ContinueGame");
             net::Log("ContinueGame ok=%s", ok ? "true" : "false");
             net::EnterPhase(Phase::World);
@@ -1032,6 +1049,7 @@ bool PlaySeq(const std::string& key, ue::UObject* seq, bool looping) {
 
 // main.lua:424-429
 void SetRate(double rate) {
+    if (partb::IsHardenFrozen()) rate = 0.0;
     if (P().animRate < 0.0 || std::fabs(P().animRate - rate) > 0.05) {
         FnCall c(Valid(P().mesh) ? P().mesh : nullptr, "SetPlayRate");
         if (c.ok()) {
@@ -1424,6 +1442,23 @@ void DriveTick() {
         return;
     }
     P().peerEverSeen = true;
+    // [R16-CINEHIDE] Hide the partner puppet during in-game cinematics so the two
+    // player models never overlap / clip inside one another at cinematic anchors.
+    // Kill switch: CINEHIDE_OFF.txt.
+    static int s_cineHideOff = -1;
+    if (s_cineHideOff < 0) s_cineHideOff = net::FileExists("CINEHIDE_OFF.txt") ? 1 : 0;
+    const bool inCine = !s_cineHideOff &&
+        ((state().dialog.mine.active && state().dialog.mine.kind == 2) ||
+         (state().dialog.peer.active && state().dialog.peer.kind == 2));
+    if (inCine) {
+        if (!P().hidden) {
+            net::Log("[R16-CINEHIDE] hiding partner puppet during cinematic (%s)",
+                     !state().dialog.mine.name.empty() ? state().dialog.mine.name.c_str()
+                                                       : state().dialog.peer.name.c_str());
+        }
+        SetHidden(true);
+        return;
+    }
     if (P().bodyReady) SetHidden(false);
 
     Vec3 loc;

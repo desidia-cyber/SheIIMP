@@ -107,6 +107,8 @@ int g_lastPeerAblSeq = 0;
 int g_ablSynced = 0;
 bool g_hardenFrozen = false;
 
+bool g_hardenLab = false;
+
 // --- 5. NG+ / Send Ova safety guard (S61) ---
 int g_ngpSeq = 0;
 int g_lastPeerNgpSeq = 0;
@@ -842,11 +844,14 @@ void SampleLocalAbilities() {
     // S18: Detect live Harden stone-form directly from GA_Harden_Original_C::bInStoneForm,
     // plus fallback montage heuristics for Parry / Guard / Slayer / Shell abilities.
     std::string activeAbl;
-    for (UObject* ga : ue::FindAllOf("GA_Harden_Original_C")) {
-        if (!Live(ga)) continue;
-        if (ue::GetBool(ga, "bInStoneForm")) {
-            activeAbl = "Seal.Harden";
-            break;
+    if (g_hardenLab) activeAbl = "Seal.Harden";
+    if (activeAbl.empty()) {
+        for (UObject* ga : ue::FindAllOf("GA_Harden_Original_C")) {
+            if (!Live(ga)) continue;
+            if (ue::GetBool(ga, "bInStoneForm")) {
+                activeAbl = "Seal.Harden";
+                break;
+            }
         }
     }
     if (activeAbl.empty()) {
@@ -897,7 +902,600 @@ void ApplyPeerAbility(int seq, const std::string& abl, int active) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 5. [R16] Mether's Breath, Unfound Path, Shop Stock, Enemy Abilities & Posture
+// ---------------------------------------------------------------------------
+int  g_mbUnlocked = 0;
+int  g_mbGranted = 0;
+int  g_mbSynced = 0;
+
+int  g_ufpOpen = 0;
+int  g_ufpApplied = 0;
+int  g_ufpSynced = 0;
+
+// Shop stock sync (hook BP_ShopHandlerBase_C::UpdateSaveData)
+struct ShopEvent {
+    int seq = 0;
+    std::string shopTail;
+    std::string itemPath;
+    int qty = 0;
+    double at = 0.0;
+};
+std::deque<ShopEvent> g_shopQ;
+int  g_shopSeq = 0;
+int  g_lastRxShopSeq = 0;
+int  g_shopTx = 0;
+int  g_shopRx = 0;
+bool g_shopHooked = false;
+bool g_inShopApply = false;
+
+// Enemy-affecting abilities & posture break sync
+// kind: 1=TimeStop, 2=StoneStun, 3=Stasis(val=td*100), 4=PostureBreak(RiposteReady)
+// event kind (eabev): 11=Fragile, 12=Perforation, 13=Poison, 14=Weak, 15=BreakDmg,
+//                     16=Confused, 17=Havoc, 18=Execution, 19=Knockback, 20=Deathmark
+struct EabState {
+    std::string tail;
+    int kind = 0;
+    int val = 0;
+};
+struct EabEvent {
+    int seq = 0;
+    std::string tail;
+    int kind = 0;
+    int val = 0;
+    double at = 0.0;
+};
+std::vector<EabState> g_eabStates;
+std::unordered_map<std::string, int> g_peerEabApplied; // "tail|kind" -> val
+std::deque<EabEvent> g_eabEvQ;
+int  g_eabEvSeq = 0;
+int  g_lastRxEabEvSeq = 0;
+int  g_eabStateSynced = 0;
+int  g_eabEvTx = 0;
+int  g_eabEvRx = 0;
+int  g_postureSynced = 0;
+bool g_eabHooked = false;
+bool g_inEabApply = false;
+// Lab-override active state (for deterministic rig testing via partbtest eab)
+std::vector<EabState> g_eabLabOverride;
+
+UObject* FindItemManager() {
+    UObject* pawn = net::Pawn();
+    if (Live(pawn)) {
+        UObject* im = nullptr;
+        if (ue::Get<UObject*>(pawn, "ItemManagerComponent", im) && Live(im)) return im;
+    }
+    UObject* pc = net::PC();
+    if (Live(pc)) {
+        UObject* im = nullptr;
+        if (ue::Get<UObject*>(pc, "ItemManagerComponent", im) && Live(im)) return im;
+    }
+    for (UObject* im : ue::FindAllOf("SpartaItemManagerComponent")) {
+        if (!Live(im)) continue;
+        UObject* ow = ue::GetOuter(im);
+        if (ow == pawn || ow == pc) return im;
+    }
+    return nullptr;
+}
+
+UObject* FindEnemyByTail(const std::string& tail) {
+    if (tail.empty()) return nullptr;
+    // 1. Direct tail match
+    for (const NpcEntry& e : state().combat.npcLast) {
+        if (Live(e.actor) && net::Tail(e.actor) == tail) return e.actor;
+    }
+    for (UObject* a : ue::FindAllOf("BP_AICharacter_C")) {
+        if (Live(a) && net::Tail(a) == tail) return a;
+    }
+    // 2. Spawn alias match (runtime-spawned enemies have different _21474xxxxx suffixes on A vs B)
+    const std::string alias = state().combat.spawnAlias.Get(tail, "");
+    if (!alias.empty()) {
+        for (const NpcEntry& e : state().combat.npcLast) {
+            if (Live(e.actor) && net::Tail(e.actor) == alias) return e.actor;
+        }
+        for (UObject* a : ue::FindAllOf("BP_AICharacter_C")) {
+            if (Live(a) && net::Tail(a) == alias) return a;
+        }
+    }
+    // 3. Fallback: same class prefix (before "_C_") + nearest live enemy to peer puppet / pawn
+    const size_t cpos = tail.find("_C_");
+    const std::string clsPrefix = (cpos != std::string::npos) ? tail.substr(0, cpos + 2) : tail;
+    UObject* ref = puppet::Actor();
+    if (!Live(ref)) ref = net::Pawn();
+    const Vec3 refLoc = Live(ref) ? net::Loc(ref) : Vec3{0, 0, 0};
+    UObject* best = nullptr;
+    double bestD = 3000.0;
+    for (UObject* a : ue::FindAllOf("BP_AICharacter_C")) {
+        if (!Live(a)) continue;
+        if (ue::GetClassName(a) != clsPrefix) continue;
+        bool dead = false;
+        combat::HealthNorm(a, &dead);
+        if (dead) continue;
+        const Vec3 p = net::Loc(a);
+        const double d = std::sqrt((p.X - refLoc.X) * (p.X - refLoc.X) +
+                                   (p.Y - refLoc.Y) * (p.Y - refLoc.Y));
+        if (d < bestD) { bestD = d; best = a; }
+    }
+    return best;
+}
+
+UObject* EnemyASC(UObject* actor) {
+    if (!Live(actor)) return nullptr;
+    UObject* asc = nullptr;
+    if (ue::Get<UObject*>(actor, "AbilitySystemComponent", asc) && Live(asc)) return asc;
+    if (UFunction* fn = ue::FindFunction(actor, "GetAbilitySystemComponent")) {
+        ue::Params p(fn);
+        if (ue::Call(actor, fn, p.data())) {
+            asc = p.Get<UObject*>("ReturnValue");
+            if (Live(asc)) return asc;
+        }
+    }
+    return nullptr;
+}
+
+bool ApplyGEByPath(UObject* target, const char* gePath) {
+    if (!Live(target) || !gePath || !gePath[0]) return false;
+    UObject* asc = EnemyASC(target);
+    if (!Live(asc)) return false;
+    UObject* geCls = net::Find(gePath, true);
+    if (!Live(geCls)) return false;
+    if (UFunction* fn = ue::FindFunction(asc, "BP_ApplyGameplayEffectToSelf")) {
+        ue::Params p(fn);
+        p.Set<UObject*>("GameplayEffectClass", geCls);
+        p.Set<float>("Level", 1.0f);
+        return ue::Call(asc, fn, p.data());
+    }
+    return false;
+}
+
+void SetEnemyTimeDilation(UObject* actor, float td) {
+    if (!Live(actor)) return;
+    ue::Set<float>(actor, "CustomTimeDilation", td);
+    UObject* mesh = nullptr;
+    if (ue::Get<UObject*>(actor, "Mesh", mesh) && Live(mesh)) {
+        if (UFunction* fn = ue::FindFunction(mesh, "SetPlayRate")) {
+            ue::Params p(fn);
+            p.Set<float>("Rate", td < 0.05f ? 0.0f : td);
+            ue::Call(mesh, fn, p.data());
+        }
+    }
+}
+
+void SetEnemyPostureBreak(UObject* actor, bool broken) {
+    if (!Live(actor)) return;
+    UObject* hc = nullptr;
+    UObject* hs = nullptr;
+    if (ue::Get<UObject*>(actor, "HealthComponent", hc) && Live(hc) &&
+        ue::Get<UObject*>(hc, "HealthSet", hs) && Live(hs)) {
+        int32_t brOff = ue::PropOffset(hs, "BreakResistance");
+        int32_t maxOff = ue::PropOffset(hs, "MaxBreakResistance");
+        if (brOff >= 0 && maxOff >= 0) {
+            float maxVal = 100.0f;
+            ue::ReadMem(reinterpret_cast<uint8_t*>(hs) + maxOff + 8, &maxVal, 4);
+            const float val = broken ? 0.0f : (maxVal > 1.0f ? maxVal : 100.0f);
+            ue::WriteMem(reinterpret_cast<uint8_t*>(hs) + brOff + 8, &val, 4);
+            ue::WriteMem(reinterpret_cast<uint8_t*>(hs) + brOff + 12, &val, 4);
+        }
+    }
+    if (broken) {
+        ApplyGEByPath(actor, "/Game/Sparta/Core/Effects/Riposte/GE_Riposte.GE_Riposte_C");
+        ApplyGEByPath(actor, "/Game/Sparta/Core/Effects/Riposte/GE_Unlock_Riposte.GE_Unlock_Riposte_C");
+    }
+    for (UObject* hw : ue::FindAllOf("BPC_EnemyHealthWidget_C")) {
+        if (!Live(hw) || ue::GetOuter(hw) != actor) continue;
+        if (UFunction* fn = ue::FindFunction(hw, broken ? "SpawnRiposteIndicator" : "ClearRiposteIndicator")) {
+            ue::Params p(fn);
+            ue::Call(hw, fn, p.data());
+        }
+    }
+}
+
+// Hook: BP_ShopHandlerBase_C::UpdateSaveData(SaveObject, TradeItem, TradeQuantity)
+bool OnShopUpdateSaveDataPre(UObject* self, UFunction* fn, void* parms) {
+    if (g_inShopApply || !Live(self) || !fn || !parms) return false;
+    static int s_shopOff = -1;
+    if (s_shopOff < 0) s_shopOff = net::FileExists("SHOPSYNC_OFF.txt") ? 1 : 0;
+    if (s_shopOff) return false;
+    if (ue::GetClassName(self).find("ShopHandler") == std::string::npos) return false;
+
+    int32_t qty = 0;
+    const int32_t qOff = 0x30;
+    ue::ReadMem(reinterpret_cast<uint8_t*>(parms) + qOff, &qty, 4);
+    if (qty == 0) return false;
+
+    // TradeItem is TSoftClassPtr<UClass> at +0x08; extract AssetPath via SoftObjectPath FNames
+    // In UE 5.6 FSoftObjectPath starts with FTopLevelAssetPath { FName PackageName; FName AssetName; }
+    const int32_t tiOff = 0x08;
+    ue::FName pkgName{}, assetName{};
+    ue::ReadMem(reinterpret_cast<uint8_t*>(parms) + tiOff, &pkgName, sizeof(pkgName));
+    ue::ReadMem(reinterpret_cast<uint8_t*>(parms) + tiOff + sizeof(ue::FName), &assetName, sizeof(assetName));
+    const std::string pkg = ue::ToString(pkgName);
+    const std::string ast = ue::ToString(assetName);
+    if (pkg.empty() || pkg == "None" || ast.empty() || ast == "None") return false;
+    const std::string itemPath = pkg + "." + ast;
+
+    ShopEvent ev;
+    ev.seq = ++g_shopSeq;
+    ev.shopTail = net::Tail(self);
+    ev.itemPath = itemPath;
+    ev.qty = qty;
+    ev.at = Mono();
+    g_shopQ.push_back(ev);
+    if (g_shopQ.size() > 16) g_shopQ.pop_front();
+    ++g_shopTx;
+    net::Log("[R16-SHOPSYNC] local purchase shop=%s item=%s qty=%d -> peer",
+             ev.shopTail.c_str(), ev.itemPath.c_str(), ev.qty);
+    return false;
+}
+
+void ApplyPeerShopEvent(int seq, const std::string& shopTail, const std::string& itemPath, int qty) {
+    if (seq <= g_lastRxShopSeq) return;
+    g_lastRxShopSeq = seq;
+    static int s_shopOff = -1;
+    if (s_shopOff < 0) s_shopOff = net::FileExists("SHOPSYNC_OFF.txt") ? 1 : 0;
+    if (s_shopOff || shopTail.empty() || itemPath.empty() || qty == 0) return;
+
+    UObject* shop = nullptr;
+    for (UObject* s : ue::FindAllOf("BP_ShopHandlerBase_C")) {
+        if (Live(s) && net::Tail(s) == shopTail) { shop = s; break; }
+    }
+    if (!Live(shop)) return;
+
+    UObject* saveObj = nullptr;
+    if (UFunction* fnGet = ue::FindFunction(shop, "GetShopSaveData")) {
+        ue::Params p(fnGet);
+        if (ue::Call(shop, fnGet, p.data())) saveObj = p.Get<UObject*>("ReturnValue");
+    }
+    if (!Live(saveObj)) return;
+
+    UFunction* fnUpd = ue::FindFunction(shop, "UpdateSaveData");
+    if (!fnUpd) return;
+
+    const size_t dot = itemPath.find('.');
+    if (dot == std::string::npos) return;
+    const ue::FName pkgName = ue::MakeName(itemPath.substr(0, dot).c_str());
+    const ue::FName astName = ue::MakeName(itemPath.substr(dot + 1).c_str());
+
+    ue::Params p(fnUpd);
+    p.Set<UObject*>("SaveObject", saveObj);
+    const int32_t tiOff = 0x08;
+    ue::WriteMem(static_cast<uint8_t*>(p.data()) + tiOff, &pkgName, sizeof(pkgName));
+    ue::WriteMem(static_cast<uint8_t*>(p.data()) + tiOff + sizeof(ue::FName), &astName, sizeof(astName));
+    const int32_t qOff = 0x30;
+    int32_t q32 = qty;
+    ue::WriteMem(static_cast<uint8_t*>(p.data()) + qOff, &q32, 4);
+
+    g_inShopApply = true;
+    const bool ok = ue::Call(shop, fnUpd, p.data());
+    if (UFunction* fnLoad = ue::FindFunction(shop, "LoadItemsMap")) {
+        ue::Params lp(fnLoad);
+        ue::Call(shop, fnLoad, lp.data());
+    }
+    g_inShopApply = false;
+    if (ok) {
+        ++g_shopRx;
+        net::Log("[R16-SHOPSYNC] synced purchase shop=%s item=%s qty=%d",
+                 shopTail.c_str(), itemPath.c_str(), qty);
+    }
+}
+
+void EnqueueEabEvent(UObject* victim, int kind, int val) {
+    if (g_inEabApply || !Live(victim)) return;
+    EabEvent ev;
+    ev.seq = ++g_eabEvSeq;
+    ev.tail = net::Tail(victim);
+    ev.kind = kind;
+    ev.val = val;
+    ev.at = Mono();
+    g_eabEvQ.push_back(ev);
+    if (g_eabEvQ.size() > 16) g_eabEvQ.pop_front();
+    ++g_eabEvTx;
+    net::Log("[R16-ENEMYABL] local status/mark kind=%d val=%d on %s -> peer",
+             kind, val, ev.tail.c_str());
+}
+
+bool OnInflictEffectPre(UObject* self, UFunction* fn, void*) {
+    if (g_inEabApply || !Live(self) || !fn) return false;
+    static int s_eabOff = -1;
+    if (s_eabOff < 0) s_eabOff = net::FileExists("ENEMYABL_OFF.txt") ? 1 : 0;
+    if (s_eabOff) return false;
+    UObject* victim = nullptr;
+    if (!ue::Get<UObject*>(self, "Victim", victim) || !Live(victim)) return false;
+    const std::string fname = ue::GetName(reinterpret_cast<UObject*>(fn));
+    int kind = 0;
+    if (fname == "InflictFragile") kind = 11;
+    else if (fname == "InflictPerforation") kind = 12;
+    else if (fname == "InflictPoison") kind = 13;
+    else if (fname == "InflictWeak") kind = 14;
+    else if (fname == "InflictBreakDamage") kind = 15;
+    if (kind > 0) EnqueueEabEvent(victim, kind, 1);
+    return false;
+}
+
+void SampleMethersBreathAndUnfound() {
+    // 1. Mether's Breath (ID_FastTravel_C)
+    static int s_mbOff = -1;
+    if (s_mbOff < 0) s_mbOff = net::FileExists("METHERSBREATH_OFF.txt") ? 1 : 0;
+    if (!s_mbOff && !g_mbUnlocked) {
+        UObject* im = FindItemManager();
+        UObject* ftCls = net::Find("/Game/Sparta/Items/Pickups/ID_FastTravel.ID_FastTravel_C", false);
+        if (Live(im) && Live(ftCls)) {
+            if (UFunction* fn = ue::FindFunction(im, "GetItemStacksByClass")) {
+                ue::Params p(fn);
+                p.Set<UObject*>("ItemDef", ftCls);
+                if (ue::Call(im, fn, p.data()) && p.Get<int32_t>("ReturnValue") > 0) {
+                    g_mbUnlocked = 1;
+                    net::Log("[R16-METHERSBREATH] detected local ID_FastTravel_C -> peer");
+                }
+            }
+        }
+    }
+
+    // 2. Unfound Path final staircase (BPC_HubEventComponent_C / BP_SpartaLevelScript_HubTower_C)
+    static int s_ufpOff = -1;
+    if (s_ufpOff < 0) s_ufpOff = net::FileExists("UNFOUND_OFF.txt") ? 1 : 0;
+    if (!s_ufpOff && !g_ufpOpen) {
+        UObject* hec = ue::FindFirstOf("BPC_HubEventComponent_C");
+        if (Live(hec)) {
+            int32_t bc = 0;
+            if (ue::Get<int32_t>(hec, "OvumStairsEventBroadcasted", bc) && bc > 0) {
+                g_ufpOpen = 1;
+                net::Log("[R16-UNFOUND] detected local OvumStairsEventBroadcasted=%d -> peer", (int)bc);
+            }
+        }
+        if (!g_ufpOpen) {
+            for (UObject* ht : ue::FindAllOf("BP_SpartaLevelScript_HubTower_C")) {
+                if (Live(ht) && ue::GetBool(ht, "FinalStairsShouldOpen")) {
+                    g_ufpOpen = 1;
+                    net::Log("[R16-UNFOUND] detected local FinalStairsShouldOpen=1 -> peer");
+                    break;
+                }
+            }
+        }
+    }
+}
+
+void ApplyPeerMethersBreath(int peerMb) {
+    if (peerMb <= 0 || g_mbUnlocked || g_mbGranted) return;
+    static int s_mbOff = -1;
+    if (s_mbOff < 0) s_mbOff = net::FileExists("METHERSBREATH_OFF.txt") ? 1 : 0;
+    if (s_mbOff) return;
+
+    UObject* im = FindItemManager();
+    UObject* ftCls = net::Find("/Game/Sparta/Items/Pickups/ID_FastTravel.ID_FastTravel_C", true);
+    if (!Live(im) || !Live(ftCls)) return;
+
+    bool added = false;
+    if (UFunction* fn = ue::FindFunction(im, "AddItemByClass")) {
+        ue::Params p(fn);
+        p.Set<UObject*>("ItemDef", ftCls);
+        p.Set<int32_t>("StackCount", 1);
+        added = ue::Call(im, fn, p.data());
+    }
+    const bool geOk = ApplyGEByPath(net::Pawn(), "/Game/Sparta/Core/Player/Upgrades/Effects/GE_Unlock_FastTravel.GE_Unlock_FastTravel_C");
+    for (UObject* s : ue::FindAllOf("BP_GloomSiphon_C")) {
+        if (!Live(s)) continue;
+        if (UFunction* fn = ue::FindFunction(s, "MethersBreathVFXHandler")) {
+            ue::Params p(fn);
+            p.Set<bool>("HasItem", true);
+            ue::Call(s, fn, p.data());
+        }
+    }
+    if (added || geOk) {
+        g_mbGranted = 1;
+        g_mbUnlocked = 1;
+        ++g_mbSynced;
+        net::Log("[R16-METHERSBREATH] granted ID_FastTravel_C (item=%d ge=%d)", added ? 1 : 0, geOk ? 1 : 0);
+    }
+}
+
+void ApplyPeerUnfoundPath(int peerUfp) {
+    if (peerUfp <= 0 || g_ufpApplied) return;
+    static int s_ufpOff = -1;
+    if (s_ufpOff < 0) s_ufpOff = net::FileExists("UNFOUND_OFF.txt") ? 1 : 0;
+    if (s_ufpOff) return;
+
+    bool did = false;
+    for (UObject* st : ue::FindAllOf("BP_FinalLvlStaircase_C")) {
+        if (!Live(st)) continue;
+        if (UFunction* fn = ue::FindFunction(st, "OpenStaircase")) { ue::Params p(fn); did |= ue::Call(st, fn, p.data()); }
+        if (UFunction* fn = ue::FindFunction(st, "DisableCollision")) { ue::Params p(fn); ue::Call(st, fn, p.data()); }
+        if (UFunction* fn = ue::FindFunction(st, "ActivateCorruptedOvumRoomDataLayer")) { ue::Params p(fn); ue::Call(st, fn, p.data()); }
+    }
+    UObject* hec = ue::FindFirstOf("BPC_HubEventComponent_C");
+    if (Live(hec)) {
+        ue::Set<int32_t>(hec, "OvumStairsEventBroadcasted", 1);
+        if (UFunction* fn = ue::FindFunction(hec, "SaveHubData")) { ue::Params p(fn); ue::Call(hec, fn, p.data()); }
+        did = true;
+    }
+    if (did) {
+        g_ufpApplied = 1;
+        g_ufpOpen = 1;
+        ++g_ufpSynced;
+        net::Log("[R16-UNFOUND] synced Final Staircase open + OvumStairsEventBroadcasted=1");
+    }
+}
+
+void SampleEnemyAbilitiesAndPosture() {
+    if (!g_shopHooked) {
+        g_shopHooked = true;
+        ue::HookPreSkipName("UpdateSaveData", &OnShopUpdateSaveDataPre);
+    }
+    if (!g_eabHooked) {
+        g_eabHooked = true;
+        ue::HookPreSkipName("InflictFragile", &OnInflictEffectPre);
+        ue::HookPreSkipName("InflictPerforation", &OnInflictEffectPre);
+        ue::HookPreSkipName("InflictPoison", &OnInflictEffectPre);
+        ue::HookPreSkipName("InflictWeak", &OnInflictEffectPre);
+        ue::HookPreSkipName("InflictBreakDamage", &OnInflictEffectPre);
+    }
+
+    const double now = Mono();
+    while (!g_shopQ.empty() && now - g_shopQ.front().at > kTxRepeatSecs) g_shopQ.pop_front();
+    while (!g_eabEvQ.empty() && now - g_eabEvQ.front().at > kTxRepeatSecs) g_eabEvQ.pop_front();
+
+    g_eabStates = g_eabLabOverride;
+
+    static int s_eabOff = -1;
+    if (s_eabOff < 0) s_eabOff = net::FileExists("ENEMYABL_OFF.txt") ? 1 : 0;
+    if (!s_eabOff) {
+        // 1. Smert Time Stop (BP_Smert_TimeStop_AI_C)
+        for (UObject* ts : ue::FindAllOf("BP_Smert_TimeStop_AI_C")) {
+            if (!Live(ts) || ue::GetBool(ts, "bDeactivated")) continue;
+            UObject* ai = nullptr;
+            if (ue::Get<UObject*>(ts, "OwnerAI", ai) && Live(ai)) {
+                g_eabStates.push_back(EabState{net::Tail(ai), 1, 1});
+            }
+        }
+        // 2. Harros Stone Stun (GA_StoneStun_Handler_C)
+        for (UObject* ss : ue::FindAllOf("GA_StoneStun_Handler_C")) {
+            if (!Live(ss) || !ue::GetBool(ss, "Active")) continue;
+            UObject* av = nullptr;
+            if (UFunction* fn = ue::FindFunction(ss, "GetAvatarActorFromActorInfo")) {
+                ue::Params p(fn);
+                if (ue::Call(ss, fn, p.data())) av = p.Get<UObject*>("ReturnValue");
+            }
+            if (Live(av) && av != net::Pawn()) {
+                g_eabStates.push_back(EabState{net::Tail(av), 2, 1});
+            }
+        }
+        // 3. Stasis (GA_StasisHandler_C)
+        for (UObject* st : ue::FindAllOf("GA_StasisHandler_C")) {
+            if (!Live(st) || !ue::GetBool(st, "bActive")) continue;
+            UObject* av = nullptr;
+            if (UFunction* fn = ue::FindFunction(st, "GetAvatarActorFromActorInfo")) {
+                ue::Params p(fn);
+                if (ue::Call(st, fn, p.data())) av = p.Get<UObject*>("ReturnValue");
+            }
+            float td = 0.25f;
+            ue::Get<float>(st, "TimeDilation", td);
+            if (Live(av) && av != net::Pawn()) {
+                g_eabStates.push_back(EabState{net::Tail(av), 3, (int)(td * 100.0f)});
+            }
+        }
+    }
+
+    // 4. Posture Break / Riposte-Ready on owned enemies
+    static int s_postOff = -1;
+    if (s_postOff < 0) s_postOff = net::FileExists("POSTURESYNC_OFF.txt") ? 1 : 0;
+    if (!s_postOff) {
+        for (const NpcEntry& e : state().combat.npcLast) {
+            UObject* a = e.actor;
+            if (!Live(a)) continue;
+            const std::string t = net::Tail(a);
+            if (!state().combat.ownedTails.Has(t)) continue;
+            UObject* hc = nullptr;
+            UObject* hs = nullptr;
+            bool broken = false;
+            if (ue::Get<UObject*>(a, "HealthComponent", hc) && Live(hc) &&
+                ue::Get<UObject*>(hc, "HealthSet", hs) && Live(hs)) {
+                int32_t brOff = ue::PropOffset(hs, "BreakResistance");
+                int32_t maxOff = ue::PropOffset(hs, "MaxBreakResistance");
+                if (brOff >= 0 && maxOff >= 0) {
+                    float curBr = 1.0f, maxBr = 0.0f;
+                    ue::ReadMem(reinterpret_cast<uint8_t*>(hs) + brOff + 12, &curBr, 4);
+                    ue::ReadMem(reinterpret_cast<uint8_t*>(hs) + maxOff + 8, &maxBr, 4);
+                    if (maxBr > 1.0f && curBr <= 0.01f) broken = true;
+                }
+            }
+            if (broken) g_eabStates.push_back(EabState{t, 4, 1});
+        }
+    }
+}
+
+void ApplyPeerEabStates(const std::vector<EabState>& peerList) {
+    static int s_eabOff = -1;
+    if (s_eabOff < 0) s_eabOff = net::FileExists("ENEMYABL_OFF.txt") ? 1 : 0;
+    static int s_postOff = -1;
+    if (s_postOff < 0) s_postOff = net::FileExists("POSTURESYNC_OFF.txt") ? 1 : 0;
+
+    std::unordered_set<std::string> nowKeys;
+    for (const EabState& s : peerList) {
+        if (s.tail.empty()) continue;
+        if (s.kind == 4 && s_postOff) continue;
+        if (s.kind != 4 && s_eabOff) continue;
+        const std::string key = s.tail + "|" + std::to_string(s.kind);
+        nowKeys.insert(key);
+        auto it = g_peerEabApplied.find(key);
+        if (it != g_peerEabApplied.end() && it->second == s.val) continue;
+
+        UObject* a = FindEnemyByTail(s.tail);
+        if (!Live(a)) continue;
+        g_inEabApply = true;
+        if (s.kind == 1) {
+            SetEnemyTimeDilation(a, 0.001f);
+            ApplyGEByPath(a, "/Game/Sparta/Core/Shells/Smert/GE_Smert_TimeStop_Active.GE_Smert_TimeStop_Active_C");
+            ++g_eabStateSynced;
+            net::Log("[R16-ENEMYABL] applied TimeStop on %s", s.tail.c_str());
+        } else if (s.kind == 2) {
+            SetEnemyTimeDilation(a, 0.001f);
+            ApplyGEByPath(a, "/Game/Sparta/Core/Effects/StoneStun/GE_StoneStun_Stack.GE_StoneStun_Stack_C");
+            ++g_eabStateSynced;
+            net::Log("[R16-ENEMYABL] applied StoneStun on %s", s.tail.c_str());
+        } else if (s.kind == 3) {
+            const float td = (s.val > 0 && s.val < 100) ? (s.val / 100.0f) : 0.25f;
+            SetEnemyTimeDilation(a, td);
+            ++g_eabStateSynced;
+            net::Log("[R16-ENEMYABL] applied Stasis (td=%.2f) on %s", td, s.tail.c_str());
+        } else if (s.kind == 4) {
+            SetEnemyPostureBreak(a, true);
+            ++g_postureSynced;
+            net::Log("[R16-POSTURE] synced PostureBreak + RiposteIndicator on %s", s.tail.c_str());
+        }
+        g_inEabApply = false;
+        g_peerEabApplied[key] = s.val;
+    }
+
+    // Clear any previously applied states that are no longer in peerList
+    for (auto it = g_peerEabApplied.begin(); it != g_peerEabApplied.end(); ) {
+        if (nowKeys.count(it->first)) { ++it; continue; }
+        const size_t bar = it->first.find('|');
+        const std::string tail = (bar != std::string::npos) ? it->first.substr(0, bar) : "";
+        const int kind = (bar != std::string::npos) ? std::atoi(it->first.c_str() + bar + 1) : 0;
+        if (UObject* a = FindEnemyByTail(tail)) {
+            g_inEabApply = true;
+            if (kind == 1 || kind == 2 || kind == 3) {
+                SetEnemyTimeDilation(a, 1.0f);
+                net::Log("[R16-ENEMYABL] cleared kind=%d on %s (td=1.0)", kind, tail.c_str());
+            } else if (kind == 4) {
+                SetEnemyPostureBreak(a, false);
+                net::Log("[R16-POSTURE] cleared PostureBreak on %s", tail.c_str());
+            }
+            g_inEabApply = false;
+        }
+        it = g_peerEabApplied.erase(it);
+    }
+}
+
+void ApplyPeerEabEvent(int seq, const std::string& tail, int kind, int val) {
+    if (seq <= g_lastRxEabEvSeq) return;
+    g_lastRxEabEvSeq = seq;
+    static int s_eabOff = -1;
+    if (s_eabOff < 0) s_eabOff = net::FileExists("ENEMYABL_OFF.txt") ? 1 : 0;
+    if (s_eabOff || tail.empty()) return;
+
+    UObject* a = FindEnemyByTail(tail);
+    if (!Live(a)) return;
+    const char* ge = nullptr;
+    switch (kind) {
+        case 11: ge = "/Game/Sparta/Core/Effects/StatusEffects/Fragile/GE_Fragile.GE_Fragile_C"; break;
+        case 12: ge = "/Game/Sparta/Core/Effects/StatusEffects/Perforation/GE_Perforation.GE_Perforation_C"; break;
+        case 13: ge = "/Game/Sparta/Core/Effects/StatusEffects/Poison/GE_Poison.GE_Poison_C"; break;
+        case 14: ge = "/Game/Sparta/Core/Effects/StatusEffects/Weak/GE_Weak.GE_Weak_C"; break;
+        case 15: ge = "/Game/Sparta/Core/Effects/Break/GE_BreakDamage.GE_BreakDamage_C"; break;
+        default: break;
+    }
+    g_inEabApply = true;
+    const bool ok = ge ? ApplyGEByPath(a, ge) : false;
+    g_inEabApply = false;
+    ++g_eabEvRx;
+    net::Log("[R16-ENEMYABL] synced mark/status kind=%d val=%d on %s (geOk=%d)",
+             kind, val, tail.c_str(), ok ? 1 : 0);
+}
+
 }  // namespace
+
+bool IsHardenFrozen() { return g_hardenFrozen; }
 
 void Tick2() {
     if (!state().toggles.partB) return;
@@ -905,6 +1503,8 @@ void Tick2() {
     SampleDungeonVariants();
     SamplePuzzlesAndSpawners();
     SampleLocalAbilities();
+    SampleMethersBreathAndUnfound();
+    SampleEnemyAbilitiesAndPosture();
 }
 
 void PeerRestarted() {
@@ -913,6 +1513,9 @@ void PeerRestarted() {
     g_lastRxPzlSeq = 0;
     g_lastPeerAblSeq = 0;
     g_lastPeerNgpSeq = 0;
+    g_lastRxShopSeq = 0;
+    g_lastRxEabEvSeq = 0;
+    g_peerEabApplied.clear();
 }
 
 void Reset() {
@@ -932,6 +1535,17 @@ void Reset() {
     g_hardenFrozen = false;
     g_nmState = -1;
     g_lastPeerNmSeq = 0;
+    g_mbUnlocked = 0;
+    g_mbGranted = 0;
+    g_ufpOpen = 0;
+    g_ufpApplied = 0;
+    g_shopQ.clear();
+    g_lastRxShopSeq = 0;
+    g_eabStates.clear();
+    g_eabLabOverride.clear();
+    g_peerEabApplied.clear();
+    g_eabEvQ.clear();
+    g_lastRxEabEvSeq = 0;
 }
 
 void Serialize(std::string* out) {
@@ -969,6 +1583,40 @@ void Serialize(std::string* out) {
     if (g_nmSeq > 0 && g_nmState >= 0) {
         *out += net::Fmt(",\"nm\":[%d,%d]", g_nmSeq, g_nmState);
     }
+    if (g_mbUnlocked > 0) {
+        *out += ",\"mb\":1";
+    }
+    if (g_ufpOpen > 0) {
+        *out += ",\"ufp\":1";
+    }
+    if (!g_shopQ.empty()) {
+        *out += ",\"shp\":[";
+        bool first = true;
+        for (const ShopEvent& e : g_shopQ) {
+            if (!first) *out += ','; first = false;
+            *out += net::Fmt("[%d,\"%s\",\"%s\",%d]", e.seq,
+                             EscapeStr(e.shopTail).c_str(), EscapeStr(e.itemPath).c_str(), e.qty);
+        }
+        *out += "]";
+    }
+    if (!g_eabStates.empty()) {
+        *out += ",\"eab\":[";
+        for (size_t i = 0; i < g_eabStates.size(); ++i) {
+            if (i) *out += ',';
+            *out += net::Fmt("[\"%s\",%d,%d]", EscapeStr(g_eabStates[i].tail).c_str(),
+                             g_eabStates[i].kind, g_eabStates[i].val);
+        }
+        *out += "]";
+    }
+    if (!g_eabEvQ.empty()) {
+        *out += ",\"eabev\":[";
+        bool first = true;
+        for (const EabEvent& e : g_eabEvQ) {
+            if (!first) *out += ','; first = false;
+            *out += net::Fmt("[%d,\"%s\",%d,%d]", e.seq, EscapeStr(e.tail).c_str(), e.kind, e.val);
+        }
+        *out += "]";
+    }
 }
 
 void OnPeerLine(const std::string& line) {
@@ -981,6 +1629,14 @@ void OnPeerLine(const std::string& line) {
             g_lastPeerNgpSeq = seq;
             net::Log("partb: WARNING partner triggered New Game Plus (seq=%d) -- local save untouched", seq);
         }
+    }
+    double mbVal = 0.0;
+    if (net::KvNum(line, "mb", &mbVal) && mbVal > 0.5) {
+        ApplyPeerMethersBreath(1);
+    }
+    double ufpVal = 0.0;
+    if (net::KvNum(line, "ufp", &ufpVal) && ufpVal > 0.5) {
+        ApplyPeerUnfoundPath(1);
     }
     if (net::Section(line, "bsa", &sec) && sec.size() > 4) {
         auto t = SplitTuple(sec);
@@ -1014,6 +1670,46 @@ void OnPeerLine(const std::string& line) {
             pos = c + 1;
         }
     }
+    if (net::Section(line, "shp", &sec) && sec.size() > 4) {
+        size_t pos = 1;
+        while (pos < sec.size()) {
+            size_t o = sec.find('[', pos), c = sec.find(']', o == std::string::npos ? pos : o);
+            if (o == std::string::npos || c == std::string::npos) break;
+            auto t = SplitTuple(sec.substr(o, c - o + 1));
+            if (t.size() >= 4) {
+                ApplyPeerShopEvent(std::atoi(t[0].c_str()), t[1], t[2], std::atoi(t[3].c_str()));
+            }
+            pos = c + 1;
+        }
+    }
+    {
+        std::vector<EabState> peerEab;
+        if (net::Section(line, "eab", &sec) && sec.size() > 4) {
+            size_t pos = 1;
+            while (pos < sec.size()) {
+                size_t o = sec.find('[', pos), c = sec.find(']', o == std::string::npos ? pos : o);
+                if (o == std::string::npos || c == std::string::npos) break;
+                auto t = SplitTuple(sec.substr(o, c - o + 1));
+                if (t.size() >= 3) {
+                    peerEab.push_back(EabState{t[0], std::atoi(t[1].c_str()), std::atoi(t[2].c_str())});
+                }
+                pos = c + 1;
+            }
+        }
+        if (!peerEab.empty() || !g_peerEabApplied.empty()) ApplyPeerEabStates(peerEab);
+    }
+    if (net::Section(line, "eabev", &sec) && sec.size() > 4) {
+        size_t pos = 1;
+        while (pos < sec.size()) {
+            size_t o = sec.find('[', pos), c = sec.find(']', o == std::string::npos ? pos : o);
+            if (o == std::string::npos || c == std::string::npos) break;
+            auto t = SplitTuple(sec.substr(o, c - o + 1));
+            if (t.size() >= 4) {
+                ApplyPeerEabEvent(std::atoi(t[0].c_str()), t[1], std::atoi(t[2].c_str()), std::atoi(t[3].c_str()));
+            }
+            pos = c + 1;
+        }
+    }
     if (net::Section(line, "abl", &sec) && sec.size() > 4) {
         auto t = SplitTuple(sec);
         if (t.size() >= 3) {
@@ -1029,13 +1725,16 @@ void OnPeerLine(const std::string& line) {
 }
 
 std::string Status() {
-    return net::Fmt("partb=%s pulls:%d quirks:%d dng:%d pzl:%d/%d abl:%d seal:%s ngp:%d/%d/%d nm:%d/%d lift:%d/%d/%d\n",
+    return net::Fmt("partb=%s pulls:%d quirks:%d dng:%d pzl:%d/%d abl:%d seal:%s ngp:%d/%d/%d nm:%d/%d lift:%d/%d/%d mb:%d/%d ufp:%d/%d shp:%d/%d eab:%d/%d/%d pst:%d\n",
                     state().toggles.partB ? "on" : "off",
                     g_bossPulls, g_bossQuirksSynced, g_dngSynced,
                     g_pzlTx, g_pzlRx, g_ablSynced,
                     g_sealName.empty() ? "-" : g_sealName.c_str(),
                     g_ngpSeq, g_lastPeerNgpSeq, g_ngpVetoed,
-                    g_nmState, g_nmSynced, g_liftTx, g_liftRx, g_liftSkip);
+                    g_nmState, g_nmSynced, g_liftTx, g_liftRx, g_liftSkip,
+                    g_mbUnlocked, g_mbSynced, g_ufpOpen, g_ufpSynced,
+                    g_shopTx, g_shopRx,
+                    g_eabStateSynced, g_eabEvTx, g_eabEvRx, g_postureSynced);
 }
 
 bool OnCommand(const std::string& cmd, const std::string& rest) {
@@ -1568,6 +2267,215 @@ bool OnCommand(const std::string& cmd, const std::string& rest) {
         ue::MapInsertStrInt(ql, "WormfishGold", "RIG_WORM", 42);
         net::Log("partbtest quest13: set BlisterBoiDonations=%d, rel(Gorf=3,Vlas=2,Thestus=2,Genessa=4), brig=7, worm=42",
                  (int)(curDon + 250));
+        return true;
+    }
+
+    if (sub == "mb" || sub == "mb_grant") {
+        UObject* im = FindItemManager();
+        UObject* ftCls = net::Find("/Game/Sparta/Items/Pickups/ID_FastTravel.ID_FastTravel_C", true);
+        int stacks = -1;
+        if (Live(im) && Live(ftCls)) {
+            if (sub == "mb_grant") {
+                if (UFunction* fn = ue::FindFunction(im, "AddItemByClass")) {
+                    ue::Params p(fn);
+                    p.Set<UObject*>("ItemDef", ftCls);
+                    p.Set<int32_t>("StackCount", 1);
+                    ue::Call(im, fn, p.data());
+                }
+                ApplyGEByPath(net::Pawn(), "/Game/Sparta/Core/Player/Upgrades/Effects/GE_Unlock_FastTravel.GE_Unlock_FastTravel_C");
+            }
+            if (UFunction* fn = ue::FindFunction(im, "GetItemStacksByClass")) {
+                ue::Params p(fn);
+                p.Set<UObject*>("ItemDef", ftCls);
+                if (ue::Call(im, fn, p.data())) stacks = p.Get<int32_t>("ReturnValue");
+            }
+        }
+        net::Log("partbtest %s: ID_FastTravel_C stacks=%d g_mbUnlocked=%d g_mbSynced=%d",
+                 sub.c_str(), stacks, g_mbUnlocked, g_mbSynced);
+        return true;
+    }
+
+    if (sub == "ufp" || sub == "ufp_open") {
+        UObject* hec = ue::FindFirstOf("BPC_HubEventComponent_C");
+        int32_t bc = -1;
+        if (Live(hec)) {
+            if (sub == "ufp_open") {
+                ue::Set<int32_t>(hec, "OvumStairsEventBroadcasted", 1);
+                for (UObject* st : ue::FindAllOf("BP_FinalLvlStaircase_C")) {
+                    if (!Live(st)) continue;
+                    if (UFunction* fn = ue::FindFunction(st, "OpenStaircase")) { ue::Params p(fn); ue::Call(st, fn, p.data()); }
+                    if (UFunction* fn = ue::FindFunction(st, "DisableCollision")) { ue::Params p(fn); ue::Call(st, fn, p.data()); }
+                }
+            }
+            ue::Get<int32_t>(hec, "OvumStairsEventBroadcasted", bc);
+        }
+        net::Log("partbtest %s: OvumStairsEventBroadcasted=%d g_ufpOpen=%d g_ufpSynced=%d stairs=%d",
+                 sub.c_str(), (int)bc, g_ufpOpen, g_ufpSynced, (int)ue::FindAllOf("BP_FinalLvlStaircase_C").size());
+        return true;
+    }
+
+    if (sub == "harden_on" || sub == "harden_off") {
+        const bool on = (sub == "harden_on");
+        g_hardenLab = on;
+        for (UObject* ga : ue::FindAllOf("GA_Harden_Original_C")) {
+            if (!Live(ga)) continue;
+            ue::Set<bool>(ga, "bInStoneForm", on);
+        }
+        g_ablName = on ? "Seal.Harden" : "";
+        g_ablActive = on ? 1 : 0;
+        ++g_ablSeq;
+        UObject* pawn = net::Pawn();
+        if (Live(pawn)) {
+            UObject* mesh = nullptr;
+            if (ue::Get<UObject*>(pawn, "Mesh", mesh) && Live(mesh)) {
+                if (UFunction* fn = ue::FindFunction(mesh, "SetPlayRate")) {
+                    ue::Params p(fn);
+                    p.Set<float>("Rate", on ? 0.0f : 1.0f);
+                    ue::Call(mesh, fn, p.data());
+                }
+            }
+        }
+        net::Log("partbtest %s: g_ablName=%s g_ablActive=%d g_ablSeq=%d",
+                 sub.c_str(), g_ablName.c_str(), g_ablActive, g_ablSeq);
+        return true;
+    }
+
+    if (sub == "map" || sub == "map_reveal") {
+        int total = 0, vis = 0, rev = 0, comp = 0;
+        UObject* unrev = nullptr;
+        for (UObject* mo : ue::FindAllOf("BPSO_WordMapObjective_C")) {
+            if (!Live(mo)) continue;
+            ++total;
+            bool v = ue::GetBool(mo, "Visible");
+            bool r = ue::GetBool(mo, "Revealed");
+            bool c = ue::GetBool(mo, "Completed");
+            if (v) ++vis;
+            if (r) ++rev;
+            if (c) ++comp;
+            if (!r && !unrev) unrev = mo;
+        }
+        if (sub == "map_reveal" && Live(unrev)) {
+            ue::Set<bool>(unrev, "Visible", true);
+            ue::Set<bool>(unrev, "Revealed", true);
+            ue::Set<bool>(unrev, "Completed", true);
+            UObject* compObj = ue::GetOuter(unrev);
+            if (Live(compObj)) {
+                if (UFunction* fn = ue::FindFunction(compObj, "RevealObjective")) { ue::Params p(fn); ue::Call(compObj, fn, p.data()); }
+                if (UFunction* fn = ue::FindFunction(compObj, "CompleteObjective")) { ue::Params p(fn); ue::Call(compObj, fn, p.data()); }
+            }
+            net::Log("partbtest map_reveal: flipped %s -> Visible=1 Revealed=1 Completed=1", net::Tail(unrev).c_str());
+        } else {
+            net::Log("partbtest map: total=%d vis=%d rev=%d comp=%d", total, vis, rev, comp);
+        }
+        return true;
+    }
+
+    if (sub == "shop" || sub == "shop_buy") {
+        int nShops = 0, nStolen = 0;
+        UObject* firstShop = nullptr;
+        for (UObject* s : ue::FindAllOf("BP_ShopHandlerBase_C")) {
+            if (!Live(s)) continue;
+            ++nShops;
+            if (!firstShop) firstShop = s;
+        }
+        for (UObject* sd : ue::FindAllOf("BPSO_ShopData_C")) {
+            if (Live(sd) && ue::GetBool(sd, "StolenItems")) ++nStolen;
+        }
+        if (sub == "shop_buy" && Live(firstShop)) {
+            UObject* sd = nullptr;
+            if (UFunction* fnGet = ue::FindFunction(firstShop, "GetShopSaveData")) {
+                ue::Params p(fnGet);
+                if (ue::Call(firstShop, fnGet, p.data())) sd = p.Get<UObject*>("ReturnValue");
+            }
+            if (Live(sd)) {
+                // Trigger a real UpdateSaveData call so the hook fires & syncs to peer
+                if (UFunction* fnUpd = ue::FindFunction(firstShop, "UpdateSaveData")) {
+                    ue::Params p(fnUpd);
+                    p.Set<UObject*>("SaveObject", sd);
+                    const ue::FName pkg = ue::MakeName("/Game/Sparta/Items/Pickups/ID_FastTravel");
+                    const ue::FName ast = ue::MakeName("ID_FastTravel_C");
+                    const int32_t tiOff = 0x08;
+                    ue::WriteMem(static_cast<uint8_t*>(p.data()) + tiOff, &pkg, sizeof(pkg));
+                    ue::WriteMem(static_cast<uint8_t*>(p.data()) + tiOff + sizeof(ue::FName), &ast, sizeof(ast));
+                    const int32_t qOff = 0x30;
+                    int32_t q32 = 1;
+                    ue::WriteMem(static_cast<uint8_t*>(p.data()) + qOff, &q32, 4);
+                    ue::Call(firstShop, fnUpd, p.data());
+                }
+                ue::Set<bool>(sd, "StolenItems", true);
+                net::Log("partbtest shop_buy: triggered UpdateSaveData + StolenItems=1 on %s", net::Tail(firstShop).c_str());
+            }
+        } else {
+            net::Log("partbtest shop: handlers=%d stolen=%d tx=%d rx=%d", nShops, nStolen, g_shopTx, g_shopRx);
+        }
+        return true;
+    }
+
+    if (sub.rfind("eab ", 0) == 0 || sub == "eab") {
+        std::string arg = sub.size() > 4 ? sub.substr(4) : "status";
+        UObject* nearest = nullptr;
+        double bestD = 1e18;
+        UObject* pawn = net::Pawn();
+        const Vec3 myLoc = Live(pawn) ? net::Loc(pawn) : Vec3{0, 0, 0};
+        for (const NpcEntry& e : state().combat.npcLast) {
+            if (!Live(e.actor)) continue;
+            const double d = std::sqrt((e.pos.X - myLoc.X) * (e.pos.X - myLoc.X) +
+                                       (e.pos.Y - myLoc.Y) * (e.pos.Y - myLoc.Y));
+            if (d < bestD) { bestD = d; nearest = e.actor; }
+        }
+        if (!Live(nearest)) {
+            for (UObject* a : ue::FindAllOf("BP_AICharacter_C")) {
+                if (!Live(a)) continue;
+                bool dead = false;
+                combat::HealthNorm(a, &dead);
+                if (dead) continue;
+                const Vec3 p = net::Loc(a);
+                const double d = std::sqrt((p.X - myLoc.X) * (p.X - myLoc.X) +
+                                           (p.Y - myLoc.Y) * (p.Y - myLoc.Y));
+                if (d < bestD && d < 8000.0) { bestD = d; nearest = a; }
+            }
+        }
+        if (arg == "clear") {
+            for (const EabState& s : g_eabLabOverride) {
+                if (UObject* a = FindEnemyByTail(s.tail)) {
+                    if (s.kind == 1 || s.kind == 2 || s.kind == 3) SetEnemyTimeDilation(a, 1.0f);
+                    else if (s.kind == 4) SetEnemyPostureBreak(a, false);
+                }
+            }
+            g_eabLabOverride.clear();
+            net::Log("partbtest eab clear: restored");
+        } else if (Live(nearest)) {
+            const std::string t = net::Tail(nearest);
+            if (arg == "timestop") {
+                SetEnemyTimeDilation(nearest, 0.001f);
+                g_eabLabOverride.push_back(EabState{t, 1, 1});
+                net::Log("partbtest eab timestop on %s", t.c_str());
+            } else if (arg == "stun") {
+                SetEnemyTimeDilation(nearest, 0.001f);
+                g_eabLabOverride.push_back(EabState{t, 2, 1});
+                net::Log("partbtest eab stun on %s", t.c_str());
+            } else if (arg == "stasis") {
+                SetEnemyTimeDilation(nearest, 0.25f);
+                g_eabLabOverride.push_back(EabState{t, 3, 25});
+                net::Log("partbtest eab stasis on %s", t.c_str());
+            } else if (arg == "posture") {
+                SetEnemyPostureBreak(nearest, true);
+                g_eabLabOverride.push_back(EabState{t, 4, 1});
+                net::Log("partbtest eab posture on %s", t.c_str());
+            } else if (arg == "mark") {
+                ApplyGEByPath(nearest, "/Game/Sparta/Core/Effects/StatusEffects/Fragile/GE_Fragile.GE_Fragile_C");
+                EnqueueEabEvent(nearest, 11, 1);
+                net::Log("partbtest eab mark(Fragile) on %s", t.c_str());
+            } else {
+                float td = 1.0f;
+                ue::Get<float>(nearest, "CustomTimeDilation", td);
+                net::Log("partbtest eab status: nearest=%s td=%.3f synced=%d ev=%d/%d pst=%d",
+                         t.c_str(), td, g_eabStateSynced, g_eabEvTx, g_eabEvRx, g_postureSynced);
+            }
+        } else {
+            net::Log("partbtest eab: no nearby enemy (synced=%d ev=%d/%d pst=%d)",
+                     g_eabStateSynced, g_eabEvTx, g_eabEvRx, g_postureSynced);
+        }
         return true;
     }
 

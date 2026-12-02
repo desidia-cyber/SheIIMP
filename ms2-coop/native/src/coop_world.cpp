@@ -163,6 +163,9 @@ const WsKind kKinds[kKindCount] = {
     // boolean half of this class is watched here.
     {"BPSO_WoodenElevator_C", {"HasBrokenOnce", nullptr, nullptr, nullptr}, false, false},
     // [R5-WORLD] end
+    // [R16-MAPSHOP] World map objectives/markers (game typo: WordMapObjective) + shop theft
+    {"BPSO_WordMapObjective_C", {"Visible", "Revealed", "Completed", "ShowArea"}, false, false},
+    {"BPSO_ShopData_C", {"StolenItems", nullptr, nullptr, nullptr}, false, false},
 };
 
 static_assert(sizeof(kKinds) / sizeof(kKinds[0]) == static_cast<size_t>(kWsKindCount),
@@ -1365,6 +1368,23 @@ void WsApplyOne(const std::string& key, const WsRow& e, int how) {
                         const bool bOk = CallNoArg(owner, "MoveLiftUP", &bErr);
                         net::Log("ws boss live: BP_BlockoutGate_C.MoveLiftUP() ok=%d %s",
                                  bOk ? 1 : 0, bErr.c_str());
+                    }
+                } else if (std::strcmp(cls, "BPSO_WordMapObjective_C") == 0 &&
+                           !net::FileExists("MAPSYNC_OFF.txt")) {
+                    // [R16-MAPSYNC] World map objectives/markers: mark PlayedRevealScript=true
+                    // so remote sync doesn't interrupt combat with fullscreen map popups, and
+                    // call RevealObjective / CompleteObjective / ShowArea on the owning component.
+                    ue::Set<bool>(e.obj, "PlayedRevealScript", true);
+                    ue::UObject* comp = ue::GetOuter(e.obj);
+                    if (net::Valid(comp)) {
+                        std::string mErr;
+                        if (std::strcmp(field, "Revealed") == 0) {
+                            CallNoArg(comp, "RevealObjective", &mErr);
+                        } else if (std::strcmp(field, "Completed") == 0) {
+                            CallNoArg(comp, "CompleteObjective", &mErr);
+                        } else if (std::strcmp(field, "ShowArea") == 0) {
+                            CallNoArg(comp, "ShowArea", &mErr);
+                        }
                     }
                 } else if (owner && std::strcmp(cls, "BPSO_GenessaSensor_C") == 0 &&
                            std::strcmp(field, "SensorClensed") == 0) {

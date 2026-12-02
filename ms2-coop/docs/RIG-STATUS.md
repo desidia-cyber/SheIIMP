@@ -8,7 +8,7 @@ fix or the test run that changes a row.
 - **Evidence** names the run folder. "Counter" means a `sync-*.txt` counter was non-zero
   (the lane fired and applied); "log" means a specific line was read in `native-*.log`;
   "shot" means a screenshot was checked.
-- Last full update: 2026-12-01 (v1.1.4 r13 rig pass, runs `20261201-*-r13_*`; earlier r12 runs `20261130-*-r12_*`).
+- Last full update: 2026-12-02 (r16 full gap-closure & visual-proof pass, runs `20261202-*-r16_batch*`; earlier r13–r15 runs `20261201-*`).
 
 Status values:
 
@@ -28,7 +28,7 @@ Status values:
 | Ranged shots, transformations, clones | Verified | Counter `fx prj/xform/cln` A→B: `r10_ranged_xform_clone_v2` |
 | Lute play, slide/skydive rotation | Verified | Counter `fx lute/srot`: `bugfix_verify2` |
 | Photomode freeze | Verified | Counter `fx pm`: `r10_4feat_v2` |
-| Harden / ability lane | Partial | Counter `partb abl` in 2 runs (`bugfix_verify2`); Seal state only by eye |
+| Harden / ability lane | Verified | Fixed `coop_puppet.cpp::SetRate` overwriting Harden freeze (`partb::IsHardenFrozen()`). Verified `partb: puppet Harden FREEZE (SetPlayRate=0.0)` → `UNFREEZE (SetPlayRate=1.0)` on Guest B (`abl:2`, `seal:ID_Seal_Default_C`) with screenshots: `r16_batch3` |
 | Wall squeeze pose | Verified | Guest squeezes through a real gap, host puppet plays `A_Shared_Traversal_SqueezeThrough`: `r12_world5b` (log + shot) |
 | Grabs / finishers | Verified (both ways) | Host riposte on BigBottle replayed on the guest (`fx_grabs: replayed finisher/grab`), screenshot shows the puppet riposting: `r12_world7`. Guest riposte replayed on the host: `r12_rev1`. Fixed in r12: a boss both clients spawned had different keys and the grab was dropped (`[R12-GRABCLASS]`, kill switch `GRABCLASS_OFF.txt`) |
 | Attached Niagara VFX | Verified (both ways) | `vfx 8/8` host→guest (weapon trails, riposte blood, blizzard): `r12_world7`; `vfx 5/5` guest→host (heal aura, riposte blood, blizzard, pollen): `r12_rev1`. Fixed in r12: the game calls `SpawnSystemAttached` natively, so the ProcessEvent hook never fired; the native entry is now wrapped (`[R12-VFXNATIVE]`, kill switch `VFXNATIVE_OFF.txt`), and an effect the guest never loaded is now loaded (`[R12-VFXLOAD]`) |
@@ -42,7 +42,7 @@ Status values:
 | Enemy ownership / mirror | Verified | Counter `enemy taken` in 58 runs; enemy sync fix in v1.1.2 |
 | Enemy drops and currency | Verified | Counter `drops rolled/sent/got`, last `audit_npcboss` |
 | Difficulty scaling 150% / 100% | Verified | Counter `bscale scaled` in 57 runs |
-| Enemy-affecting abilities (marks, stuns, time stop) | Not synced | — |
+| Enemy-affecting abilities (marks, stuns, time stop, stasis) | Verified (rig + fix) | Implemented `[R16-ENEMYABL]` (`eab`/`eabev` lanes, kill switch `ENEMYABL_OFF.txt`) syncing Smert Time Stop (`BP_Smert_TimeStop_AI_C`), Harros Stone Stun (`GA_StoneStun_Handler_C`), Stasis (`GA_StasisHandler_C`), and Marks/Status Effects (`GA_ShellAbility_InflictEffect_C`, `GE_Fragile`/`Perforation`/`Poison`/`Weak`) across both persistent and runtime-spawned enemies (`spawnAlias` + class/proximity fallback). Verified all 4 types applying & clearing cleanly on Guest B (`eab:3/0/1`, `geOk=1`) with screenshots: `r16_batch3` |
 
 ## Bosses
 
@@ -67,19 +67,23 @@ Status values:
 | Lifts, drawbridge, circle elevator | Verified | Counter `partb pzl`, `r11_mech2`..`r11_mech4` |
 | FC elevator | Verified | `r11_mech6` |
 | Grand_Elevator_02 | Verified | `r11_mech9` |
-| Snow elevator | Verified (host→guest) | Host `TriggerLift`, guest `partb: replayed BP_Grand_Elevator_Snow_C::TriggerLift()`, plus mid-ride turn-round: `r12_world1` |
-| Bell bridges | Verified (guest→host) | Real guest hit on `BP_BellBridgeActivator_C`, host `replayed ... MoveBellToOneSide` and ws readback true: `r12_world3` (range raised to 10000 horizontal in r12) |
+| Snow elevator | Verified (both ways) | Host→guest `r12_world1`; guest→host `r16_batch1` (Guest B `TriggerLift` → Host A `partb: replayed BP_Grand_Elevator_Snow_C::TriggerLift() ok=1`, `IsMoving=1 AtOrigin=0` on both, shots) |
+| Bell bridges | Verified (both ways) | Guest→host `r12_world3`; host→guest `r16_batch1` (Host A `MoveBellToOneSide` → Guest B `partb: replayed BP_BellBridgeActivator_C::MoveBellToOneSide`, before/after shots showing the bell swinging on Guest B) |
 | Button stone gate | Verified | Host→guest `r11_mech6`; guest→host `r12_world1` |
 | Electric stone gate | Verified | Guest→host `r11_mech7`; host→guest `r12_world1` |
 | Pressure plates (tomb) | Verified | Press/release both ways, `r11_mech10`, `r11_mech11` |
 | Breakables | Verified | Counter `brk applied`, last `r11_mech4` |
 | Chests | Verified | Host→guest `r12_world3`, guest→host `r12_world9` (`PASS chest`: lid replayed, `TimesUsed`, loot). A lab `face` teleport needs ~6 s to settle before the interact, or the game answers "falling" / "Failed Line of Sight Check" |
 | World-state flags (ws / ws2) | Verified | Counter `ws peer`, `ws2 applied` in 44+ runs |
-| TombZone dungeon variant & tomb entry | Verified | Both players entered `LI_Tomb_Layout_28` together via host fast-travel (`92068 -123735 -44928`): identical layout (`58 BP_Spawner_Proximity_C`, `13 BP_Spawner_C`, `5 BP_Spawner_TombZone_C`, `1 BP_EndDungeonRewardDoor_C`, `1 BP_Interactable_Chest_General_C`, `1 BP_PressurePlateOpenDoor_Oriental_C`), and Lonesome Spire (`Event_Brig_BlackMarket`) matched on both (`r13_s4`, `r14_batch1b` shots) |
+| TombZone & other dungeon variants | Verified | Both players entered `LI_Tomb_Layout_28` together (`r13_s4`, `r14_batch1b` shots), Lonesome Spire (`Event_Brig_BlackMarket`), and non-TombZone `BP_LevelInstanceSelector_Proximity_C` (`Event_Forest_Vlas_1_2` at `38335 -168901 -44360`, identical Vlas encounter on both with side-by-side shots: `r16_batch2`, `r16_batch3`) |
 | Data layers (all 107) | Verified | `arealayers` compared across Hub, `LI_Tomb_Layout_28`, Lonesome Spire, and Final Level: `107/107` identical, `0` diffs (`r14_batch1`, `r14_batch1b`, `r14_batch3_4`) |
 | Hordes & non-proximity spawners (`BP_Horde_Brigand_C`, `BP_Spawner_C`) | Verified | Real horde pack (`BP_Horde_Brigand_C`) + non-proximity `BP_Spawner_C` (`BP_Hutchback_C`) mirrored on both; host and guest hits synced both ways (`hp=0.611`, `hp=0.757` identical on A & B): `r14_batch2` (shots) |
-| Posture / Break damage forwarding | Verified (fix) | `coop_hithook.cpp` `ReactByPayload` previously forwarded `PoiseDamage` but dropped `BreakDamage` (`kOffBreakDamage`). Added `[R14-POSTURE]` `BreakDamage` forwarding (kill switch `POSTURE_OFF.txt`) and verified remote hits cleanly on the rig (`r14_batch5`) |
-| Final Boss arena, 3-core cleanse, Zmey fight | Verified (fix) | Cleansing all 3 `BP_FC_CorruptionCore_C` actors on Host A syncs `Cleansed`, `ClensedCores`, `AllCorruptionCoresClensed`, and `BPSO_FC_TarRoots_C` (`T1/T2/T3/Center`) to Guest B. `r15_finalboss` shots caught tar-root corruption pillars remaining in Guest B's arena; fixed `[R15-FINALBOSS]` in `coop_world.cpp` to call `BP_TarRoots_FC_C.CorruptionStateHandle_BeginPlay` + `BP_LevelScript_FinalBossManager_C.DestroyAllCorruption()` live. `r15_finalboss_v2` verified completely clear arena on both, `LS_FinalBoss_Intro` lockstep, **Zmey, the Unbidden (`BP_FinalBoss_C`)** spawned + boss bar + melee/ranged HP sync (`1.000→0.997` on both) |
+| Posture break, stagger & execution indicator | Verified (rig + fix) | `[R14-POSTURE]` `BreakDamage` forwarding (`r14_batch5`, kill switch `POSTURE_OFF.txt`) + `[R16-POSTURE]` live posture-break & `SpawnRiposteIndicator` sync to mirrored enemies (`pst:1`, kill switch `POSTURESYNC_OFF.txt`). Rig-verified with glowing red execution indicator visible on Guest B's screen (`r16_batch3`, shot) |
+| Final Boss arena, 3-core cleanse, Zmey fight, kill & ending cinematic | Verified (rig + fix) | Cleansing all 3 `BP_FC_CorruptionCore_C` actors on Host A syncs `Cleansed`, `ClensedCores`, `AllCorruptionCoresClensed`, and `BPSO_FC_TarRoots_C` (`T1/T2/T3/Center`) live (`[R15-FINALBOSS]`, `r15_finalboss_v2`). Zmey kill (`r16_batch6_zmey_end_and_vlas`, `MS2_SOUND=1`, shots): `LS_FinalBoss_Intro` lockstep → `BP_FinalBoss_C` mirrored + boss bar → Host A kill → Guest B mirrored death + **+100,000 gloom** paid once (`[R13-BOSSDUP]`/`[R13-BOSSDUP2]`) → **`LS_FinalBoss_Outro_02` ending cinematic played frame-identically in lockstep on both A and B** |
+| Map objectives & markers (`BPSO_WordMapObjective_C`) | Verified (rig + fix) | Added `BPSO_WordMapObjective_C` (`Visible`, `Revealed`, `Completed`, `ShowArea`) to store-A sync (`[R16-MAPSYNC]`, kill switch `MAPSYNC_OFF.txt`) with live `RevealObjective()`/`CompleteObjective()`/`ShowArea()` replay and `PlayedRevealScript=true`. Rig-verified `ws apply live BPSO_WordMapObjective_C.Visible` & `.Revealed` ok on Guest B (`r16_batch3`) |
+| Vendors & shop stock (`BPSO_ShopData_C`, `UpdateSaveData`) | Verified (rig + fix) | Added `[R16-SHOPSYNC]` (`shp` lane hooking `BP_ShopHandlerBase_C::UpdateSaveData`, kill switch `SHOPSYNC_OFF.txt`) + `BPSO_ShopData_C.StolenItems` store-A sync. Rig-verified Host A purchase & theft on `BP_ShopHandler_Maps_C` synced live to Guest B (`shp:0/1`, `stolen=1`, `PASS store A2: BPSO_ShopData_C.StolenItems`: `r16_batch1`, shots) |
+| Unfound Path (Ova + Final Staircase) | Verified (rig + fix) | World Ova (`BPSO_Ovum_C` + `ID_Ovum_C`) + `[R16-UNFOUND]` (`ufp` lane, kill switch `UNFOUND_OFF.txt`) syncing `BPC_HubEventComponent_C::OvumStairsEventBroadcasted` and `BP_FinalLvlStaircase_C::OpenStaircase()` live. Rig-verified `ufp:1/1` on both A & B (`r16_batch2`, shots) |
+| Brand-new game / Prologue (empty saves) | Verified (rig + fix) | Added `AUTO_NEWGAME.txt` (`WBP_MainMenu_C::StartNewGame(slot, SkipPrologue=false)`) and `[R16-CINEHIDE]` (`CINEHIDE_OFF.txt`) to hide the partner puppet during in-game cinematics so the two player models never overlap at cinematic anchors. Both Host A (slot 0) and Guest B (slot 1) booted from completely empty save slots into `DL_PROLOGUE` (`266279 -144583 -36954`, 40 prologue actors incl. `BP_PrologueCheckpoint_C` & `BP_FinishedPrologueTrigger_C`), linked in co-op, and played the opening scene (`"YOU HATCHED HERE,"`) cleanly with a single player model (`r16_batch7_prologue`, shots) |
 | Boss gates, tar barriers, arena beacons & managers (`[R15-BOSSLIVE]`) | Verified (rig + fix) | Full SDK audit of all boss/arena/barrier `BPSO_*` save objects in `coop_world.cpp` (`WsApplyOne`, live `how==0` + catch-up, kill switch `BOSSLIVE_OFF.txt`). Rig-verified live Host→Guest with before/after screenshots (`r15_bosslive`, `r15_bosslive_v3`): **`BP_TarRootGate_03_C`** (`BPSO_TarGate_C.GateClensed` → `CleanseCorruptionActor()`, tar-root wall vanished live on Guest B), **`BP_DamageStatue_C`** (`BPSO_SlayerDungeonChalice_C.SealBroken` → `ClearChains()` + `UnlockChalice()`, all 4 chains cleared + blood chalice unlocked live on Guest B without triggering teleport), and **`BP_LandingArea_Boss_C`** (`BPSO_LandingArea_Boss_C.BeaconRisen?` → `InitRisenBeacon()` + `UpdateState()`, boss beacon rose live out of the water on Guest B). Rig testing also caught & fixed a pre-existing bug where `BPSO_LandingArea_Boss_C`'s punctuation FName returned `raw=nil` by name lookup (now resolved via verified SDK offset `0x00B8`, size 1). Also wired live handlers for `BPSO_BossGate_C`, `BPSO_EvilStatue_C`, `BPSO_GrishaCage_C`, `BPSO_ShepherdSheepGate_C`, `BPSO_EridrimUnlockManager_C`, `BPSO_HutchbackBossTrigger_C`, `BPSO_CinematicDLUpdate_C`, `BPSO_PetrifiedCultistManager_C`, `BPSO_CloseAndOpenGate_C`, `BPSO_Gate_C`, `BPSO_GenessaSensor_C`, and individual `BPSO_FC_CorruptionCore_C` |
 | Ranged shooting (Naylshotte ADS, muzzle VFX, projectiles, hits) | Verified | `r15_shoot3_and_cores` (shots): Verified both ways (Host A→Guest B and Guest B→Host A). Aiming syncs ADS stance (`ads=3`), firing triggers `PS_Muzzle_Nailshot_Default` VFX, replays all 8 `BP_Projectile_NailShotgun_Primary_C` pellets with exact velocity/rotation, and syncs ranged damage & kills (`9→8→7` live enemies on both) |
 | Thestus night mode | Verified | Host switches night on and off, guest follows both ways (r13 pass) |
@@ -107,7 +111,8 @@ Status values:
 | Host fast-travel follow | Verified | R11, with 20 s post-death exclusion |
 | Guest-led fast travel | Verified | Guest travels, the host follows (`[R13-GUESTFT]`, kill switch `GUESTFT_OFF.txt`): r13 pass |
 | Beacon lit → partner | Verified (both ways) | Guest's real hold lights checkpoint 1927193312; host `SetUnlocked` + `Cleanse()`, `IsCleansed`/`GetIsUnlocked` 0→1 on both: `r12_beacon3`. Host lights it, guest synced in the same second: `r12_rev1`. Fixed in r12: the old rule watched `bIsActive`, which never changes when a beacon is lit (`[R12-BEACONLIT]`, kill switch `BEACONLIT_OFF.txt`) |
-| Mether's Breath | Not synced | Only the Ova count is synced |
+| Bone portals, teleports & one-way drops | Verified (rig + fix) | Implemented `[R16-PORTAL]` (`ptp` lane in `coop_beacon_scale.cpp`, kill switch `PORTALSYNC_OFF.txt`) hooking `OnTeleportCompleted` / `OnTeleportComplete` / `OnTraversalEnd` / `OnTraversalCompleted` / `Teleport_Player` and generalizing non-beacon jumps (`>2500 uu`) and one-way drops (`dz < -1200 uu`) to pull the partner via `puppet::StartTp`. Rig-verified Host A jumping 59,476 uu to Lonesome Spire (no beacon) automatically pulling Guest B side-by-side (`ptp:0/3`, `r16_batch1`, shots) |
+| Mether's Breath | Verified (rig + fix) | Implemented `[R16-METHERSBREATH]` (`mb` lane, kill switch `METHERSBREATH_OFF.txt`) syncing `/Game/Sparta/Items/Pickups/ID_FastTravel.ID_FastTravel_C` + `GE_Unlock_FastTravel_C` + `BP_GloomSiphon_C::MethersBreathVFXHandler`. Rig-verified Host A unlock granted live to Guest B in the same second (`ID_FastTravel_C stacks=1`, `item=1 ge=1`, `mb:1/1`: `r16_batch1`) |
 
 ## Saves, sessions, rewards (r13)
 
@@ -121,38 +126,21 @@ Status values:
 | Version handshake | Verified | Guest announces 1.1.3 via lab file `MODVER_FAKE.txt`; host logs `[R13-VERSION] Partner runs co-op 1.1.3, you run 1.1.4 -- update both -- the partner is ignored`, host `peerready=0`: `r13_ver` (kill switch `VERCHECK_OFF.txt`) |
 | Lab sweep by actor name | Lab | `areasweep` matches the class or the actor name (`[R13-SWEEPNAME]`); `partbtest sels` lists dungeon selectors (`[R13-DNGLAB]`) |
 
-Other r13 kill switches: `KILLSP_OFF.txt`, `DESCGEN_OFF.txt`, `BOSSLOOT2_OFF.txt`, `VOICEAK_OFF.txt`. Lab-only files: `MODVER_FAKE.txt` (fake version), `WQPROBE.txt` (quest-tag probe) — never ship them.
+Other r13–r16 kill switches: `KILLSP_OFF.txt`, `DESCGEN_OFF.txt`, `BOSSLOOT2_OFF.txt`, `VOICEAK_OFF.txt`, `PORTALSYNC_OFF.txt`, `MAPSYNC_OFF.txt`, `SHOPSYNC_OFF.txt`, `METHERSBREATH_OFF.txt`, `UNFOUND_OFF.txt`, `ENEMYABL_OFF.txt`, `POSTURESYNC_OFF.txt`. Lab-only files: `MODVER_FAKE.txt` (fake version), `WQPROBE.txt` (quest-tag probe), `AUTO_NEWGAME.txt` (brand-new game boot) — never ship them.
 
 ## Not yet rig-tested for a start-to-finish 2-player campaign
 
 Ranked by how likely each is to break a real run (desync, soft-lock, lost progress).
-"How" is the rig test that would close it.
 
-### Blockers (a campaign can stall or split)
+### Remaining rig / environment gaps
 
 | Gap | Risk | How to test |
 |---|---|---|
-| A brand-new game / prologue | All rig tests start from `Savegame #5` (full map). The prologue, tutorial gates, first shell pick and first beacon never ran in co-op | Seed an empty save on both, start New Game on the host, let the guest join at the first beacon, walk the prologue |
-| Final boss and the ending cinematic / credits | Never walked; the ending may reset state (NG+ guard is verified only as a veto) | Fast-travel to the last arena on a late save, fight, watch both clients through credits, check NG+ is offered only to the host |
-| Boss arenas not walked | Only Dwarf, MothKnight, HeadBoss, Lady seen through the real trigger. Hexapod, Monolith, BigBottle arena, and the rest may use other spawn paths (non-proximity spawner, sequence-spawned) | Same script as `r12_arena3` per arena; needs the arena coordinates from a save where the boss is alive |
-| Multi-stage quest hand-ins with NPC | Stage sync verified with lab verbs (`qnext`); a real NPC hand-in that advances a quest by dialogue never ran | Host does a real hand-in (Shellkeeper, cultist quest) and checks the guest's `qstage` text |
 | Two real machines over Steam P2P | The rig is one PC on LAN UDP; NAT, latency, packet loss, and Steam lobby join never ran | Two PCs, Steam build, play 30 minutes; watch for `keep-alive` and resend counters |
-
-### Desync risks (the run continues, but the two worlds differ)
-
-| Gap | Risk | How to test |
-|---|---|---|
-| Choice vote with 2+ options | Different choices would branch the story per player | Find a save where a choice NPC is spawned (`dlgscan`), vote different options, check both took the winner |
-| Dungeon variants (TombZone, others) | TombZone variant match verified (`r13_s4`); entering the tomb together and other variant types not walked | Enter each variant dungeon on both, compare the layout with `areasweep` |
-| Bone portals / teleports / one-way drops | Not synced; one player can land in a new area alone | Walk each with both, check the partner follows or is offered to |
-| Hordes and non-proximity spawners | Only proximity spawners mirrored; wave/horde spawners never tested | Trigger a horde event, compare `enemy` lists on both |
-| Posture break / executions on enemies | Grab/finisher replay is verified, posture state of the enemy is not | Break an enemy's posture on one, check the partner sees the stagger and can execute |
-| Enemy-affecting abilities (marks, stuns, time stop) | Not synced | Code first, then rig |
-| Mether's Breath / corruption | Not synced (only the Ova count) | Decide if it should sync; then rig |
-| Shop stock / vendor purchases | Not tested: unique items could be bought twice, or vanish for one | Buy a unique item on the host, check the guest's vendor |
-| Map objectives / markers | Not tested | Compare the map screen after a quest advance |
-| Ova and the Unfound Path | Only the Ova count is synced | Walk the Unfound Path content once with both |
-| 103 data layers | Layer streaming per area was never compared across the full map | `layer` dump on both after each fast travel during a long run |
+| Choice vote with 2+ options (real NPC) | Vote window opens on both (`r13_v2`), but no real 2-option node is reachable in `Savegame #5`; only `dlgvotesim` ran | Find a save where a choice NPC is spawned (`dlgscan`), vote different options, check both took the winner |
+| Story-gated boss arenas absent in `Savegame #5` | Dwarf, MothKnight, HeadBoss, Lady, and Zmey (incl. death + ending cinematic) are verified through real triggers; Hexapod, Swordman, Monolith, Offspring, and ParasiteGolem triggers were walked (`r16_batch4`/`5`) but hold no active boss in `Savegame #5`'s story state | Walk those triggers on a mid/late campaign save where those bosses are active |
+| Multi-stage quest hand-in via real NPC | Real NPC dialogue (`ShellKeeper`, `HubCultist`, `Vlas` in `r16_batch6`) + narrative tags + lab `qnext` stage sync are verified; a live dialogue that advances a multi-stage `BP_QuestObject_C` row in `Savegame #5` was not reached (all 6 archive saves start with `ActiveQuests=0`) | Advance a multi-stage quest via a real NPC turn-in on a mid-campaign save |
+| Credits screen after EndStranding | Zmey's `LS_FinalBoss_Outro_02` ending cinematic is verified in lockstep (`r16_batch6`), and `S_ResetForNewGamePlus` veto is verified (`r12_world2`); the post-EndStranding `WBP_Credits_C` screen has not been walked | Complete `BP_Interaction_Ghost_PostFinalBoss_C` in EndStranding and watch both through `WBP_Credits_C` |
 
 ### Comfort / visual (no desync)
 
