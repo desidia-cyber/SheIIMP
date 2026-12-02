@@ -142,9 +142,14 @@ bool IsProcessForeground() {
 // of this file -- the proxy does not link user32.lib.
 // ---------------------------------------------------------------------------
 std::atomic<bool> g_filterKeys{false};
+std::atomic<uint32_t> g_swallowedCount{0};
+std::atomic<uint32_t> g_lastSwallowedVk{0};
 bool g_swallowedDown[256] = {};
 HWND g_filterHwnd = nullptr;
 WNDPROC g_origWndProc = nullptr;
+DWORD g_lastMenuCloseTick = 0;
+DWORD g_postCloseDiagTick = 0;
+bool g_inputMethodHooked = false;
 
 struct User32Fns {
     using CallWndProcFn = LRESULT (WINAPI *)(WNDPROC, HWND, UINT, WPARAM, LPARAM);
@@ -192,10 +197,17 @@ LRESULT CALLBACK MenuKeyFilterProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     const unsigned vk = (unsigned)wp & 255u;
     switch (msg) {
         case WM_KEYDOWN:
-            if (g_filterKeys.load(std::memory_order_relaxed) && !IsModifierVk(wp)) {
+            // Also swallow VK_F9 before Tick30 flips g_filterKeys so opening the menu
+            // never sends a keyboard event to UE5 (which would flip CommonInput away from Gamepad).
+            if ((g_filterKeys.load(std::memory_order_relaxed) && !IsModifierVk(wp)) ||
+                (wp == VK_F9 && state().toggles.menuEnabled)) {
                 // bit 30 = key was already down: an auto-repeat.  Only a fresh press
                 // marks the key as ours, so a key held since before F9 keeps its release.
-                if ((lp & (1LL << 30)) == 0) g_swallowedDown[vk] = true;
+                if ((lp & (1LL << 30)) == 0) {
+                    g_swallowedDown[vk] = true;
+                    g_swallowedCount.fetch_add(1, std::memory_order_relaxed);
+                    g_lastSwallowedVk.store(vk, std::memory_order_relaxed);
+                }
                 return 0;
             }
             break;
@@ -212,7 +224,7 @@ LRESULT CALLBACK MenuKeyFilterProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         default:
             break;
     }
-    return U32().callWndProc(g_origWndProc, hwnd, msg, wp, lp);
+    return g_origWndProc ? U32().callWndProc(g_origWndProc, hwnd, msg, wp, lp) : 0;
 }
 
 // Called from the menu tick while the game is foreground: subclass the game's
@@ -227,9 +239,9 @@ void EnsureKeyFilter() {
     if (std::wcscmp(cls, L"UnrealWindow") != 0) return;
     WNDPROC prev = reinterpret_cast<WNDPROC>(
         u.setLongPtr(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&MenuKeyFilterProc)));
-    if (!prev) {
-        net::Log("menu: key filter install FAILED (err %lu) -- F9 keys still reach the game",
-                 GetLastError());
+    if (!prev || prev == &MenuKeyFilterProc) {
+        net::Log("menu: key filter install FAILED (err %lu, prev=%p) -- F9 keys still reach the game",
+                 GetLastError(), (void*)prev);
         return;
     }
     // Every UnrealWindow shares one class WndProc, so if UE ever recreates the
@@ -237,6 +249,131 @@ void EnsureKeyFilter() {
     g_filterHwnd = hwnd;
     g_origWndProc = prev;
     net::Log("menu: key filter installed on game window %p", (void*)hwnd);
+}
+
+// ---------------------------------------------------------------------------
+// [R13-INPUTDIAG] Compact controller/input diagnostic snapshot on menu events.
+// Helps diagnose controller-loss reports without per-frame log spam.
+// ---------------------------------------------------------------------------
+struct XInputStateMini {
+    DWORD dwPacketNumber;
+    WORD  wButtons;
+    BYTE  bLeftTrigger;
+    BYTE  bRightTrigger;
+    SHORT sThumbLX, sThumbLY, sThumbRX, sThumbRY;
+};
+
+std::string ProbeXInput() {
+    using Fn = DWORD (WINAPI *)(DWORD, XInputStateMini*);
+    static Fn s_fn = nullptr;
+    static bool s_tried = false;
+    static const char* s_dll = "none";
+    if (!s_tried) {
+        s_tried = true;
+        static const wchar_t* const kDlls[] = {L"xinput1_4.dll", L"xinput1_3.dll", L"xinput9_1_0.dll"};
+        static const char*    const kNames[] = {"1_4", "1_3", "9_1_0"};
+        for (int i = 0; i < 3; ++i) {
+            HMODULE m = GetModuleHandleW(kDlls[i]);
+            if (!m) m = LoadLibraryW(kDlls[i]);
+            if (m) {
+                s_fn = reinterpret_cast<Fn>(GetProcAddress(m, "XInputGetState"));
+                if (s_fn) { s_dll = kNames[i]; break; }
+            }
+        }
+    }
+    if (!s_fn) return "unavailable";
+    std::string out;
+    for (DWORD i = 0; i < 4; ++i) {
+        XInputStateMini st{};
+        DWORD r = s_fn(i, &st);
+        if (r == ERROR_SUCCESS) {
+            char b[48];
+            std::snprintf(b, sizeof(b), "%s%lu:ok(pkt=%lu,btn=0x%x)",
+                          out.empty() ? "" : ",", (unsigned long)i,
+                          (unsigned long)st.dwPacketNumber, (unsigned)st.wButtons);
+            out += b;
+        }
+    }
+    if (out.empty()) return std::string("none(") + s_dll + ")";
+    return out + "(" + s_dll + ")";
+}
+
+void LogInputDiag(const char* tag) {
+    const User32Fns& u = U32();
+    HWND fg = u.getForeground ? u.getForeground() : nullptr;
+
+    // 1. CommonInputSubsystem
+    std::string ciStr = "none";
+    if (UObject* ci = ue::FindFirstOf("CommonInputSubsystem")) {
+        uint8_t cur = 255, raw = 255;
+        ue::FName pad{};
+        int32_t recent = -1;
+        ue::Get<uint8_t>(ci, "CurrentInputType", cur);
+        ue::Get<uint8_t>(ci, "RawInputType", raw);
+        ue::Get<ue::FName>(ci, "GamepadInputType", pad);
+        ue::Get<int32_t>(ci, "NumberOfInputMethodChangesRecently", recent);
+        int locks = 0;
+        ue::MapForEach(ci, "CurrentInputLocks", [&](void*, void*) { ++locks; return true; });
+        char b[128];
+        std::snprintf(b, sizeof(b), "cur=%u raw=%u pad=%s chg=%d locks=%d",
+                      (unsigned)cur, (unsigned)raw, ue::ToString(pad).c_str(), recent, locks);
+        ciStr = b;
+    }
+
+    // 2. PlayerController
+    std::string pcStr = "none";
+    if (UObject* pc = ue::FindFirstOf("SpartaPlayerController")) {
+        bool showCur = ue::GetBool(pc, "bShowMouseCursor");
+        bool blkIn   = ue::GetBool(pc, "bBlockInput");
+        uint8_t ignM = 0, ignL = 0;
+        ue::Get<uint8_t>(pc, "IgnoreMoveInput", ignM);
+        ue::Get<uint8_t>(pc, "IgnoreLookInput", ignL);
+        char b[96];
+        std::snprintf(b, sizeof(b), "cur=%d blk=%d ignM=%u ignL=%u",
+                      showCur ? 1 : 0, blkIn ? 1 : 0, (unsigned)ignM, (unsigned)ignL);
+        pcStr = b;
+    }
+
+    // 3. BPC_UserInterfaceHandler_C
+    std::string uiStr = "none";
+    if (UObject* uih = ue::FindFirstOf("BPC_UserInterfaceHandler_C")) {
+        bool inMenu = ue::GetBool(uih, "bIsInGameMenu");
+        bool vcur   = ue::GetBool(uih, "bEnableVirtualCursor");
+        int32_t pauseCnt = 0;
+        ue::Get<int32_t>(uih, "PauseGameCounter", pauseCnt);
+        UObject* actMenu = nullptr;
+        ue::Get<UObject*>(uih, "ActiveMenu", actMenu);
+        std::string actName = (actMenu && ue::IsValid(actMenu)) ? ue::GetName(actMenu) : "null";
+        char b[128];
+        std::snprintf(b, sizeof(b), "inMenu=%d vcur=%d pause=%d act=%s",
+                      inMenu ? 1 : 0, vcur ? 1 : 0, pauseCnt, actName.c_str());
+        uiStr = b;
+    }
+
+    // 4. Controller-disconnected popup count
+    int discPop = (int)ue::FindAllOf("SpartaControllerDisconnectedScreen").size();
+
+    net::Log("menu: inputdiag [%s] open=%d sel=%d edit=%d fg=%p filt=%p fkeys=%d sw=%u(0x%02x) xi=[%s] ci=[%s] pc=[%s] ui=[%s] discPop=%d st=%d",
+             tag, g_open ? 1 : 0, g_sel, g_editing ? 1 : 0,
+             (void*)fg, (void*)g_filterHwnd, g_filterKeys.load(std::memory_order_relaxed) ? 1 : 0,
+             g_swallowedCount.load(std::memory_order_relaxed),
+             g_lastSwallowedVk.load(std::memory_order_relaxed),
+             ProbeXInput().c_str(), ciStr.c_str(), pcStr.c_str(), uiStr.c_str(),
+             discPop, steam::State());
+}
+
+void OnInputMethodChanged(UObject*, UFunction* fn, void* parms) {
+    if (!g_open && (GetTickCount() - g_lastMenuCloseTick) > 10000u) return;
+    uint8_t newType = 255;
+    if (fn && parms) {
+        int32_t off = ue::PropOffsetStruct(reinterpret_cast<ue::UStruct*>(fn), "bNewInputType");
+        if (off >= 0) ue::ReadMem(static_cast<uint8_t*>(parms) + off, &newType, 1);
+    }
+    net::Log("menu: inputdiag [method-changed] newType=%u open=%d fkeys=%d sw=%u(0x%02x)",
+             (unsigned)newType, g_open ? 1 : 0,
+             g_filterKeys.load(std::memory_order_relaxed) ? 1 : 0,
+             g_swallowedCount.load(std::memory_order_relaxed),
+             g_lastSwallowedVk.load(std::memory_order_relaxed));
 }
 
 bool KeyJustPressed(int vk) {
@@ -578,7 +715,12 @@ void HandleInput() {
         g_open = !g_open;
         g_editing = false;
         SyncTitleMenuVisibility(g_open);
+        if (!g_open) {
+            g_lastMenuCloseTick = GetTickCount();
+            g_postCloseDiagTick = g_lastMenuCloseTick + 1500u;
+        }
         net::Log("menu: F9 -> %s (HUD draws seen so far: %u)", g_open ? "open" : "closed", g_drawCount);
+        LogInputDiag(g_open ? "f9-open" : "f9-close");
         return;
     }
     if (!g_open) return;
@@ -586,8 +728,16 @@ void HandleInput() {
     steam::Config cfg = steam::GetConfig();
 
     if (KeyJustPressed(VK_ESCAPE)) {
-        if (g_editing) g_editing = false;
-        else { g_open = false; SyncTitleMenuVisibility(false); }
+        if (g_editing) {
+            g_editing = false;
+            LogInputDiag("esc-edit");
+        } else {
+            g_open = false;
+            SyncTitleMenuVisibility(false);
+            g_lastMenuCloseTick = GetTickCount();
+            g_postCloseDiagTick = g_lastMenuCloseTick + 1500u;
+            LogInputDiag("esc-close");
+        }
         return;
     }
 
@@ -599,6 +749,7 @@ void HandleInput() {
             if (KeyJustPressed(VK_RETURN)) {
                 g_editing = false;
                 steam::SaveConfig(cfg);
+                LogInputDiag("enter-edit-confirm");
                 return;
             }
             if (KeyJustPressed(VK_BACK) && !field->empty()) {
@@ -635,11 +786,14 @@ void HandleInput() {
     if (g_sel == 0 && (left || right || enter)) {
         cfg.network = cfg.network ? 0 : 1;
         steam::SaveConfig(cfg);
+        if (enter) LogInputDiag("enter-row0-net");
     } else if (g_sel == 1 && (left || right || enter)) {
         cfg.steamIdentity = cfg.steamIdentity ? 0 : 1;
         steam::SaveConfig(cfg);
+        if (enter) LogInputDiag("enter-row1-id");
     } else if ((g_sel == 2 || g_sel == 3) && enter) {
         g_editing = true;
+        LogInputDiag(g_sel == 2 ? "enter-row2-pw" : "enter-row3-srv");
     } else if (g_sel == 4 && (left || right)) {
         int p = (int)cfg.port + (right ? 1 : -1);
         if (p < 1024) p = 1024;
@@ -650,18 +804,22 @@ void HandleInput() {
         std::string err;
         if (steam::StartSession(true, &err)) SetFeedback("Hosting started...");
         else SetFeedback(err);
+        LogInputDiag("enter-row5-host");
     } else if (g_sel == 6 && enter) {
         std::string err;
         if (steam::StartSession(false, &err)) SetFeedback("Joining session...");
         else SetFeedback(err);
+        LogInputDiag("enter-row6-join");
     } else if (g_sel == 7 && enter) {
         steam::StopSession();
         state().peer.present = false;
         state().peer.live = false;
         SetFeedback("Disconnected.");
+        LogInputDiag("enter-row7-disc");
     } else if (g_sel == 8 && enter) {
         const uint32_t targetApp = (cfg.steamIdentity == 1) ? 480u : 2584270u;
         std::string err;
+        LogInputDiag("enter-row8-restart");
         if (steam::RestartWithAppId(targetApp, &err)) {
             SetFeedback("Relaunching with new Steam AppID...");
             ExitProcess(0);
@@ -973,6 +1131,10 @@ void Tick30() {
     if (IsProcessForeground()) EnsureKeyFilter();
     HandleInput();
     g_filterKeys.store(g_open, std::memory_order_relaxed);
+    if (g_postCloseDiagTick && (int)(GetTickCount() - g_postCloseDiagTick) >= 0) {
+        g_postCloseDiagTick = 0;
+        if (!g_open) LogInputDiag("post-close");
+    }
 }
 
 void Tick2() {
@@ -982,6 +1144,12 @@ void Tick2() {
     if (!g_hudHooked) {
         if (ue::HookPost("HUD.ReceiveDrawHUD", &OnReceiveDrawHUD)) {
             g_hudHooked = true;
+        }
+    }
+    if (!g_inputMethodHooked) {
+        if (ue::HookPost("BPC_UserInterfaceHandler_C.UpdateOnInputMethodChanged", &OnInputMethodChanged)) {
+            g_inputMethodHooked = true;
+            net::Log("menu: hooked BPC_UserInterfaceHandler_C.UpdateOnInputMethodChanged");
         }
     }
     // [R13-MENUFIX] Tick2 now runs before Sync (for the F9 HUD hook), which would
@@ -1003,7 +1171,12 @@ void Toggle() {
     g_filterKeys.store(g_open, std::memory_order_relaxed);
     g_editing = false;
     SyncTitleMenuVisibility(g_open);
+    if (!g_open) {
+        g_lastMenuCloseTick = GetTickCount();
+        g_postCloseDiagTick = g_lastMenuCloseTick + 1500u;
+    }
     net::Log("menu: F9 -> %s (HUD draws seen so far: %u)", g_open ? "open" : "closed", g_drawCount);
+    LogInputDiag(g_open ? "cmd-open" : "cmd-close");
 }
 
 }  // namespace menu
