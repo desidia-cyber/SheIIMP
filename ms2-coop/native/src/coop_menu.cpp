@@ -350,16 +350,17 @@ void LogInputDiag(const char* tag) {
         uiStr = b;
     }
 
-    // 4. Controller-disconnected popup count
+    // 4. Controller-disconnected popup count + Steam overlay presence
     int discPop = (int)ue::FindAllOf("SpartaControllerDisconnectedScreen").size();
+    int ovl = GetModuleHandleW(L"GameOverlayRenderer64.dll") ? 1 : 0;
 
-    net::Log("menu: inputdiag [%s] open=%d sel=%d edit=%d fg=%p filt=%p fkeys=%d sw=%u(0x%02x) xi=[%s] ci=[%s] pc=[%s] ui=[%s] discPop=%d st=%d",
+    net::Log("menu: inputdiag [%s] open=%d sel=%d edit=%d fg=%p filt=%p fkeys=%d sw=%u(0x%02x) xi=[%s] ci=[%s] pc=[%s] ui=[%s] discPop=%d st=%d ovl=%d",
              tag, g_open ? 1 : 0, g_sel, g_editing ? 1 : 0,
              (void*)fg, (void*)g_filterHwnd, g_filterKeys.load(std::memory_order_relaxed) ? 1 : 0,
              g_swallowedCount.load(std::memory_order_relaxed),
              g_lastSwallowedVk.load(std::memory_order_relaxed),
              ProbeXInput().c_str(), ciStr.c_str(), pcStr.c_str(), uiStr.c_str(),
-             discPop, steam::State());
+             discPop, steam::State(), ovl);
 }
 
 void OnInputMethodChanged(UObject*, UFunction* fn, void* parms) {
