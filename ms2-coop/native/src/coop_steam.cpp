@@ -32,6 +32,8 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 
+#pragma comment(lib, "user32.lib")
+
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -354,8 +356,34 @@ std::vector<HMODULE>        g_xinputSnappedMods;
 std::vector<XInputPrologue> g_xinputPrologues;
 std::atomic<bool>           g_xinputHadPadBeforeSteam{false};
 std::atomic<bool>           g_steamInitAttempted{false};
+// GetTickCount() when LoadSteamApi returned after an init attempt (0 = still running).
+// v1.1.8 restored the prologues while SteamAPI_InitFlat was still running on the
+// worker thread, and Steam then came back with null interfaces.  The restore now waits
+// until init has returned plus a grace period.
+std::atomic<DWORD>          g_steamInitSettledAt{0};
+constexpr DWORD             kXInputRestoreGraceMs = 2000;
 int                         g_xinputRestoreCount = 0;
+int                         g_xinputDevChangePosts = 0;  // WM_DEVICECHANGE nudges still to send
 bool                        g_xinputLoggedNonPatchLoss = false;
+
+// UE's FXInputInterface stops polling a pad once one XInputGetState call fails, and
+// only re-polls after WM_DEVICECHANGE (FWindowsApplication -> SetNeedsControllerStateUpdate).
+// Restoring the prologues alone leaves the game on keyboard, so tell it devices changed.
+BOOL CALLBACK PostDevChangeToOwnWindow(HWND hwnd, LPARAM) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != GetCurrentProcessId()) return TRUE;
+    wchar_t cls[64] = L"";
+    GetClassNameW(hwnd, cls, 64);
+    if (wcscmp(cls, L"UnrealWindow") == 0) {
+        PostMessageW(hwnd, WM_DEVICECHANGE, 0x0007 /*DBT_DEVNODES_CHANGED*/, 0);
+    }
+    return TRUE;
+}
+
+void PostXInputDeviceChange() {
+    EnumWindows(&PostDevChangeToOwnWindow, 0);
+}
 
 bool AnyXInputPadConnected() {
     using Fn = DWORD (WINAPI *)(DWORD, XInputStateMini*);
@@ -445,6 +473,12 @@ void TickXInputGuardGameThread() {
         return;
     }
     if (!g_xinputHadPadBeforeSteam.load(std::memory_order_acquire)) return;
+    const DWORD settled = g_steamInitSettledAt.load(std::memory_order_acquire);
+    if (settled == 0 || GetTickCount() - settled < kXInputRestoreGraceMs) return;
+    if (g_xinputDevChangePosts > 0) {
+        --g_xinputDevChangePosts;
+        PostXInputDeviceChange();
+    }
     if (AnyXInputPadConnected()) return;
 
     std::lock_guard<std::mutex> lk(g_xinputMu);
@@ -476,6 +510,10 @@ void TickXInputGuardGameThread() {
     }
     ++g_xinputRestoreCount;
     const bool padNow = AnyXInputPadConnected();
+    if (restored > 0) {
+        PostXInputDeviceChange();     // now, and on the next 3 guard ticks (1 Hz)
+        g_xinputDevChangePosts = 3;
+    }
     if (g_xinputRestoreCount <= 5) {
         ms2::Logf("steam: [R13-XINPUT] restored %d/%d Steam-hooked XInput export(s) (overlay=%d, try=%d) -> padNow=%d",
                   restored, patched, hasOverlay ? 1 : 0, g_xinputRestoreCount, padNow ? 1 : 0);
@@ -710,6 +748,8 @@ bool LoadSteamApi(int steamIdentity, SteamApi* out, std::string* err) {
     void* mm      = mmG();
     void* utils   = utG();
     if (!user || !friends || !msgs || !mm || !utils) {
+        ms2::Logf("steam: null interface(s) after init: user=%p friends=%p msgs=%p mm=%p utils=%p (weStarted=%d app=%u)",
+                  user, friends, msgs, mm, utils, weStarted ? 1 : 0, wantApp);
         if (err) *err = "Steam interfaces are null";
         return false;
     }
@@ -800,7 +840,13 @@ void RunSteamThread(Config cfg, bool isHost) {
     SetStatus(kStateStarting, "Initializing Steam P2P...");
     SteamApi api;
     std::string err;
-    if (!LoadSteamApi(cfg.steamIdentity, &api, &err)) {
+    const bool loaded = LoadSteamApi(cfg.steamIdentity, &api, &err);
+    if (g_steamInitAttempted.load(std::memory_order_acquire) &&
+        g_steamInitSettledAt.load(std::memory_order_acquire) == 0) {
+        DWORD now = GetTickCount();
+        g_steamInitSettledAt.store(now ? now : 1, std::memory_order_release);
+    }
+    if (!loaded) {
         SetStatus(kStateError, err);
         ms2::Logf("steam: init failed: %s", err.c_str());
         return;
