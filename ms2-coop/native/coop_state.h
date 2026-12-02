@@ -242,7 +242,7 @@ constexpr int    kWsApplyBudget= 6;       // applies per 2 Hz tick
 // StartingFloor is in the typed table).  The typed ints/string-arrays live in a
 // separate table in coop_world_ws2.cpp.
 // [R5-WORLD] end
-constexpr int    kWsKindCount  = 36;      // WS_KINDS entries -> 18 ticks per full pass
+constexpr int    kWsKindCount  = 38;      // WS_KINDS entries -> 19 ticks per full pass
 
 // world progression -- store B / quests / layers (main.lua:2647)
 constexpr double kWpSettle     = 10.0;    // WP_SETTLE: prime time
@@ -2365,6 +2365,7 @@ void Serialize(std::string* out);
 void OnPeerLine(const std::string& line);
 std::string Status();
 bool OnCommand(const std::string& cmd, const std::string& rest);
+bool IsHardenFrozen();
 } // namespace partb
 
 // ===========================================================================
