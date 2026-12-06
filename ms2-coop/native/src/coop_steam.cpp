@@ -210,6 +210,8 @@ struct SteamNetMsg {
     int64_t        userData;
     int64_t        usec;
     int64_t        msgNum;
+    void*          freeData;
+    void*          releaseFn;
     int32_t        channel;
     int32_t        flags;
 };
@@ -400,7 +402,6 @@ bool AnyXInputPadConnected() {
             XInputStateMini st{};
             if (fn(i, &st) == ERROR_SUCCESS) return true;
         }
-        return false;
     }
     return false;
 }
@@ -581,6 +582,7 @@ void SetStatus(int st, const std::string& msg, const std::string& peer = "") {
     std::lock_guard<std::mutex> lk(g_mu);
     g_statusMsg = msg;
     if (!peer.empty()) g_peerName = peer;
+    else if (st != kStateConnected) g_peerName.clear();
 }
 
 bool IsEmulatorDll(const std::wstring& path) {
@@ -780,6 +782,7 @@ bool LoadSteamApi(int steamIdentity, SteamApi* out, std::string* err) {
         // SteamAPI_Init so GameOverlayRenderer64.dll's late XInput hooks can be
         // rolled back on the game thread if they hide an already-working controller.
         SnapshotXInputClean();
+        g_steamInitSettledAt.store(0, std::memory_order_release);
         g_steamInitAttempted.store(true, std::memory_order_release);
 
         char appBuf[32];
@@ -788,7 +791,7 @@ bool LoadSteamApi(int steamIdentity, SteamApi* out, std::string* err) {
         SetEnvironmentVariableA("SteamGameId", appBuf);
         SetEnvironmentVariableA("SteamOverlayGameId", nullptr);
         if (auto initFlat = (int32_t (__cdecl *)(char*))GetProcAddress(m, "SteamAPI_InitFlat")) {
-            char msg[512] = {};
+            char msg[1024] = {};   // SteamErrMsg is char[1024]
             int32_t r = initFlat(msg);
             if (r != 0) {
                 if (err) *err = std::string("SteamAPI_InitFlat failed: ") + msg;
@@ -935,30 +938,17 @@ void RunSteamThread(Config cfg, bool isHost) {
     uint64_t lobby = 0;
     uint64_t peerId = 0;
 
-    if (isHost) {
-        SetStatus(kStateWaiting, "Creating Steam lobby (code " + key.substr(0, 8) + ")...");
-        uint64_t call = api.createLobby(api.mm, kLobbyPublic, kLobbyMax);
-        uint8_t buf[32] = {};
-        if (!WaitApiCall(api, call, 513, buf, sizeof(buf), 20000, &err)) {
-            api.unregisterCb(&failCb); api.unregisterCb(&reqCb);
-            SetStatus(kStateError, err);
-            ms2::Logf("steam: createLobby failed: %s", err.c_str());
-            return;
+    auto clearIo = []() {
+        std::lock_guard<std::mutex> lk(g_ioMu);
+        g_rxQueue.clear();
+        g_txQueue.clear();
+    };
+    auto sleepInterruptible = [](int ms) {
+        for (int elapsed = 0; elapsed < ms && !g_stop.load(std::memory_order_relaxed); elapsed += 50) {
+            Sleep(50);
         }
-        int32_t res = 0;
-        std::memcpy(&res, buf, 4);
-        std::memcpy(&lobby, buf + 8, 8);
-        if (res != 1 || !lobby) {
-            api.unregisterCb(&failCb); api.unregisterCb(&reqCb);
-            SetStatus(kStateError, "Steam could not create lobby");
-            ms2::Logf("steam: createLobby result=%d lobby=%llu", res, (unsigned long long)lobby);
-            return;
-        }
-        api.setLobbyData(api.mm, lobby, "ms2", "1");
-        api.setLobbyData(api.mm, lobby, "k", key.c_str());
-        ms2::Logf("steam: lobby created id=%llu (code %s)", (unsigned long long)lobby, key.substr(0, 8).c_str());
-        SetStatus(kStateWaiting, "Hosting on Steam (code " + key.substr(0, 8) + ") -- waiting for partner");
-    } else {
+    };
+    auto guestSearchAndJoin = [&]() {
         SetStatus(kStateWaiting, "Searching Steam lobby (code " + key.substr(0, 8) + ")...");
         int searchTries = 0;
         while (!g_stop.load(std::memory_order_relaxed) && !lobby) {
@@ -1003,26 +993,49 @@ void RunSteamThread(Config cfg, bool isHost) {
                         api.leaveLobby(api.mm, cand);
                         continue;
                     }
-                    {
-                        {
-                            lobby = cand;
-                            peerId = owner;
-                            SteamIdentity id = SteamIdentity::FromId(peerId);
-                            api.acceptSession(api.msgs, &id);
-                            api.sendMsg(api.msgs, &id, "KA", 2, kSendUnreliableNoNagleRestart, kChCtrl);
-                            const char* fn = api.friendName(api.friends, peerId);
-                            ms2::Logf("steam: joined lobby=%llu host=%llu (%s)",
-                                      (unsigned long long)lobby, (unsigned long long)peerId, fn ? fn : "Host");
-                            SetStatus(kStateConnected, std::string("Steam P2P linked: ") + (fn ? fn : "Host"), fn ? fn : "Host");
-                            break;
-                        }
-                    }
+                    lobby = cand;
+                    peerId = owner;
+                    SteamIdentity id = SteamIdentity::FromId(peerId);
+                    api.acceptSession(api.msgs, &id);
+                    api.sendMsg(api.msgs, &id, "KA", 2, kSendUnreliableNoNagleRestart, kChCtrl);
+                    const char* fn = api.friendName(api.friends, peerId);
+                    ms2::Logf("steam: joined lobby=%llu host=%llu (%s)",
+                              (unsigned long long)lobby, (unsigned long long)peerId, fn ? fn : "Host");
+                    SetStatus(kStateConnected, std::string("Steam P2P linked: ") + (fn ? fn : "Host"), fn ? fn : "Host");
+                    break;
                 }
             } else if (searchTries == 1 || (searchTries % 10) == 0) {
                 ms2::Logf("steam: lobby search #%d failed: %s", searchTries, err.c_str());
             }
-            if (!lobby) Sleep(1500);
+            if (!lobby) sleepInterruptible(1500);
         }
+    };
+
+    if (isHost) {
+        SetStatus(kStateWaiting, "Creating Steam lobby (code " + key.substr(0, 8) + ")...");
+        uint64_t call = api.createLobby(api.mm, kLobbyPublic, kLobbyMax);
+        uint8_t buf[32] = {};
+        if (!WaitApiCall(api, call, 513, buf, sizeof(buf), 20000, &err)) {
+            api.unregisterCb(&failCb); api.unregisterCb(&reqCb);
+            SetStatus(kStateError, err);
+            ms2::Logf("steam: createLobby failed: %s", err.c_str());
+            return;
+        }
+        int32_t res = 0;
+        std::memcpy(&res, buf, 4);
+        std::memcpy(&lobby, buf + 8, 8);
+        if (res != 1 || !lobby) {
+            api.unregisterCb(&failCb); api.unregisterCb(&reqCb);
+            SetStatus(kStateError, "Steam could not create lobby");
+            ms2::Logf("steam: createLobby result=%d lobby=%llu", res, (unsigned long long)lobby);
+            return;
+        }
+        api.setLobbyData(api.mm, lobby, "ms2", "1");
+        api.setLobbyData(api.mm, lobby, "k", key.c_str());
+        ms2::Logf("steam: lobby created id=%llu (code %s)", (unsigned long long)lobby, key.substr(0, 8).c_str());
+        SetStatus(kStateWaiting, "Hosting on Steam (code " + key.substr(0, 8) + ") -- waiting for partner");
+    } else {
+        guestSearchAndJoin();
     }
 
     // Main Steam P2P pump loop
@@ -1033,17 +1046,36 @@ void RunSteamThread(Config cfg, bool isHost) {
     // stay listed in the lobby, and the host's proactive link would re-link it
     // at once and flap Connected <-> timed out every 20 s.  A member leaves this
     // list when it sends us anything or asks for a session again.
-    std::unordered_map<uint64_t, DWORD> droppedAt;
+    // Silence timeouts use a shorter cooldown (5 s) than BYE/session-failed (60 s)
+    // so loading-screen >20 s timeouts recover quickly.
+    std::unordered_map<uint64_t, DWORD> droppedUntil;
     constexpr DWORD kRelinkCooldownMs = 60000;
-    auto markDropped = [&](uint64_t id) { if (id) droppedAt[id] = GetTickCount(); };
+    constexpr DWORD kTimeoutCooldownMs = 5000;
+    auto markDropped = [&](uint64_t id, DWORD cooldownMs) {
+        if (id) droppedUntil[id] = GetTickCount() + cooldownMs;
+    };
     auto coolingDown = [&](uint64_t id) {
-        auto it = droppedAt.find(id);
-        if (it == droppedAt.end()) return false;
-        if (GetTickCount() - it->second >= kRelinkCooldownMs) { droppedAt.erase(it); return false; }
+        auto it = droppedUntil.find(id);
+        if (it == droppedUntil.end()) return false;
+        if ((int32_t)(GetTickCount() - it->second) >= 0) { droppedUntil.erase(it); return false; }
         return true;
     };
 
     while (!g_stop.load(std::memory_order_relaxed)) {
+        // Guest lost its link (timeout / BYE / session failed): leave the dead lobby
+        // and re-search so it reconnects if the Host reloaded or recreated the lobby.
+        if (!isHost && !peerId) {
+            if (lobby) {
+                api.leaveLobby(api.mm, lobby);
+                lobby = 0;
+            }
+            sleepInterruptible(1000);
+            if (g_stop.load(std::memory_order_relaxed)) break;
+            guestSearchAndJoin();
+            lastBeat = GetTickCount();
+            lastRx = GetTickCount();
+            continue;
+        }
         if (api.weStarted) api.runCallbacks();
 
         // Accept any incoming session requests from lobby members, AND proactively
@@ -1077,7 +1109,7 @@ void RunSteamThread(Config cfg, bool isHost) {
                     if (id != me && isMember(id)) {
                         SteamIdentity si = SteamIdentity::FromId(id);
                         api.acceptSession(api.msgs, &si);
-                        droppedAt.erase(id);   // it asked again: it is alive
+                        droppedUntil.erase(id);   // it asked again: it is alive
                         if (!peerId) {
                             peerId = id;
                             lastRx = GetTickCount();
@@ -1094,8 +1126,9 @@ void RunSteamThread(Config cfg, bool isHost) {
                 for (uint64_t id : failQ) {
                     if (id == peerId) {
                         ms2::Logf("steam: session failed callback for %llu", (unsigned long long)peerId);
-                        markDropped(peerId);
+                        markDropped(peerId, kRelinkCooldownMs);
                         peerId = 0;
+                        clearIo();
                         SetStatus(kStateWaiting, "Partner disconnected -- waiting...");
                     }
                 }
@@ -1131,13 +1164,13 @@ void RunSteamThread(Config cfg, bool isHost) {
                 if (from && from != me) {
                     if (ch == kChCtrl && m->size == 3 && std::memcmp(m->data, "BYE", 3) == 0) {
                         if (from == peerId) {
-                            markDropped(peerId);
+                            markDropped(peerId, kRelinkCooldownMs);
                             peerId = 0;
-                            ClearRx();
+                            clearIo();
                             SetStatus(kStateWaiting, "Partner left session");
                         }
                     } else {
-                        droppedAt.erase(from);   // it is talking to us: alive
+                        droppedUntil.erase(from);   // it is talking to us: alive
                         if (!peerId) {
                             peerId = from;
                             lastRx = GetTickCount();
@@ -1162,9 +1195,9 @@ void RunSteamThread(Config cfg, bool isHost) {
         if (peerId && (GetTickCount() - lastRx) > (DWORD)(kSilenceLimitSecs * 1000.0)) {
             ms2::Logf("steam: partner %llu timed out (%.1fs silence)",
                       (unsigned long long)peerId, (GetTickCount() - lastRx) / 1000.0);
-            markDropped(peerId);
+            markDropped(peerId, kTimeoutCooldownMs);
             peerId = 0;
-            ClearRx();
+            clearIo();
             SetStatus(kStateWaiting, "Partner timed out -- waiting...");
         }
         Sleep(4);

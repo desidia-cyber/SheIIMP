@@ -344,7 +344,7 @@ void SampleLocalBeacon() {
         net::Log("beacon: long jump to %s right after a death -- a respawn, not a fast travel",
                  net::Tail(nearestBeacon).c_str());
     }
-    if (jumpedFar && Live(nearestBeacon) && ftSender && !afterDeath) {
+    if (jumpedFar && Live(nearestBeacon) && ftSender && !afterDeath && nowW >= g_portalEchoUntil && !g_followFalling) {
         net::Log("beacon: fast-travel notify %.0fs ago",
                  net::Now() - g_ftNotifyAt < 1.0e8 ? net::Now() - g_ftNotifyAt : -1.0);
         s_ftUntil = nowW + 3.0;
@@ -641,6 +641,11 @@ void FollowPeerFastTravel(UObject* b, const std::string& tail) {
                 // [R11-FT] the `tp` primitive, not a bare K2_TeleportTo: it hovers the pawn
                 // until the far ground has streamed in (a bare teleport to an unstreamed
                 // beacon drops the guest through the world).
+                // Guard both fast-travel and portal echo until we have landed at the beacon.
+                g_portalEchoUntil = static_cast<double>(net::Wall()) + 6.0;
+                g_followFalling = true;
+                g_portalPend = false;
+                g_fallActive = false;
                 puppet::StartTp(pawn, dst.X, dst.Y, dst.Z + 120.0);
                 ++g_bcFollowCount;
                 net::Log("beacon: followed peer fast-travel to %s (%.0f %.0f %.0f)", tail.c_str(),
@@ -784,12 +789,11 @@ void PeerRestarted() {
 void Reset() {
     g_bcTail.clear();
     g_bcState = 0;
-    g_lastPeerBcSeq = 0;
+    // g_lastPeerBcSeq / g_lastPeerPortalSeq / g_lastPeerCinSeq are NOT reset here:
+    // the peer's seq counters survive its world changes, so zeroing ours on a local
+    // level load re-applies still-lingering events.  PeerRestarted resets them.
     g_portalUntil = 0.0;
     g_portalEchoUntil = 0.0;
-    // g_lastPeerPortalSeq is NOT reset here: the peer's g_portalSeq survives its
-    // world changes, so a local Reset inside the peer's send window re-applied an
-    // old portal.  PeerRestarted resets it.
     // A new world means a new baseline: never compare positions across maps.
     g_hasPrevPawnLoc = false;
     g_prevPawn = nullptr;
@@ -802,7 +806,6 @@ void Reset() {
     g_cinTail.clear();
     g_cinActive = 0;
     g_cinSkipVote = 0;
-    g_lastPeerCinSeq = 0;
     g_cinVoteTail.clear();
     g_peerCinTail.clear();
     g_peerCinActive = 0;

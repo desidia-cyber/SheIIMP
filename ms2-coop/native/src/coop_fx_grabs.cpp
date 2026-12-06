@@ -1740,7 +1740,8 @@ bool OnPhotoModePauseOrSlomoVeto(UObject* self, UFunction* fn, void*) {
 // frozen by a mutual pause or ping-ponged back into paused=1.
 void OnPhotoModeDeactivate(UObject* self, UFunction*, void*) {
     // Solo / FX_GRABS_OFF: the game's own photomode exit is left alone.
-    if (!state().toggles.fxGrabs || !state().peer.present) return;
+    if (!state().toggles.fxGrabs) return;
+    if (!state().peer.present && !g_coopPhotoPausedUs) return;
     if (!IsInstanceOf(self, "BPC_PhotographyMode_C")) return;
     g_photoDeactivatingUntil = Mono() + 2.5;
     if (IsGamePausedNow()) SetGamePausedSafe(false);
@@ -1780,8 +1781,8 @@ void SampleLocalPhotoMode() {
             }
         }
         // If we just exited photomode while a mutual pause was active, resume cleanly.
-        // Never unpause unrelated pauses (e.g. ESC pause menu) when photomode was not active.
-        const bool justExited = (g_localPhoto.active && !next.active) || deactivating;
+        // Never unpause unrelated pauses (e.g. ESC/Inventory opened right after exit).
+        const bool justExited = (g_localPhoto.active && !next.active);
         if (!next.active && (g_coopPhotoPausedUs || (justExited && IsGamePausedNow()))) {
             SetGamePausedSafe(false);
             if (g_coopPhotoPausedUs || std::fabs((double)GetGlobalTimeDilationNow() - 1.0) > 0.02) {
@@ -1789,6 +1790,11 @@ void SampleLocalPhotoMode() {
             }
             g_coopPhotoPausedUs = false;
         }
+    } else if (g_coopPhotoPausedUs) {
+        // Peer disconnected while we were paused/slowed in mutual Photomode: restore immediately.
+        SetGamePausedSafe(false);
+        SetGlobalTimeDilationSafe(1.0f);
+        g_coopPhotoPausedUs = false;
     }
 
     if (next.active != g_localPhoto.active || next.paused != g_localPhoto.paused ||
@@ -2359,6 +2365,15 @@ void Tick15() {
         ClearPeerGroovingDetectors();
     }
 
+    // Restore pause / time dilation if peer goes silent while mutual Photomode is active
+    if (g_coopPhotoPausedUs && (!state().peer.present || (now - g_peerPhotoSeenAt) > 3.5)) {
+        net::Log("fx_grabs: peer photomode went stale -- restoring pause/time dilation");
+        SetGamePausedSafe(false);
+        SetGlobalTimeDilationSafe(1.0f);
+        g_coopPhotoPausedUs = false;
+        g_peerPhoto = PhotoModeState{};
+    }
+
     // Expire stale peer clones if peer stopped sending "cln" for > 2.5s
     for (auto it = g_peerClones.begin(); it != g_peerClones.end(); ) {
         if ((now - it->second.lastSeen) > 2.5) {
@@ -2451,13 +2466,19 @@ void PeerRestarted() {
     g_lastRxProjSeq = 0; g_lastRxGrabSeq = 0; g_lastRxVfxSeq = 0;
     g_lastRxMemSeq = 0;
     g_lastRxFpSeq = 0;
+    if (g_coopPhotoPausedUs) {
+        SetGamePausedSafe(false);
+        SetGlobalTimeDilationSafe(1.0f);
+        g_coopPhotoPausedUs = false;
+    }
+    g_peerPhoto = PhotoModeState{};
 }
 
 void Reset() {
     g_projQ.clear(); g_grabQ.clear(); g_vfxQ.clear();
     g_seenProjs.clear();
     g_remoteProjs.clear();
-    g_lastRxProjSeq = 0; g_lastRxGrabSeq = 0; g_lastRxVfxSeq = 0;
+    // g_lastRx*Seq survive local world Reset: PeerRestarted clears them.
 
     g_localXform = XformState{};
     g_useXformOverride = false;
@@ -2496,11 +2517,9 @@ void Reset() {
 
     g_localMem = ShellMemState{};
     g_peerMem = ShellMemState{};
-    g_lastRxMemSeq = 0;
 
     g_localFpUntil = 0.0;
     g_localFpTail.clear();
-    g_lastRxFpSeq = 0;
 }
 
 void Serialize(std::string* out) {

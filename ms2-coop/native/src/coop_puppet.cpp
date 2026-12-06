@@ -971,6 +971,8 @@ void Boot() {
             P().appliedBody.clear();
             ResetAnimationState();
             coop::puppet_plus::Reset();
+            coop::body::ResetPuppetBaseline();
+            coop::partb::ClearHardenFreeze();
             // The peer's weapons/look were built on the lost body: drop that cache (pointers
             // only, as on a world change) so the new puppet is dressed and armed again --
             // without it appear::Tick2 saw weaponsApplied == want and left it unarmed.

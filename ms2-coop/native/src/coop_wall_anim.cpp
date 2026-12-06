@@ -491,12 +491,13 @@ std::string Status() {
 void PeerRestarted() { g_peer.seq = -1; }
 
 void Reset() {
-    // the traversal seq survives a world change: the peer keeps its own high-water
-    // mark across our reloads, so restarting at 0 would get us ignored
-    const int seq = g_own.seq;
+    // both traversal seqs survive a local world change: PeerRestarted clears g_peer.seq
+    const int ownSeq = g_own.seq;
+    const int peerSeq = g_peer.seq;
     g_own = Own();
-    g_own.seq = seq;
+    g_own.seq = ownSeq;
     g_peer = Peer();
+    g_peer.seq = peerSeq;
 }
 
 // ===========================================================================

@@ -1095,12 +1095,15 @@ int SehDraw(UObject* hud) {
     }
 }
 
+std::atomic<bool> g_postRenderDead{false};
+
 void DetourPostRender(UObject* hud) {
     g_origPostRender(hud);
-    static bool s_dead = false;
-    if (s_dead) return;
+    if (g_postRenderDead.load(std::memory_order_relaxed)) return;
     if (!SehDraw(hud)) {
-        s_dead = true;
+        g_postRenderDead.store(true, std::memory_order_relaxed);
+        g_open = false;
+        g_filterKeys.store(false, std::memory_order_relaxed);
         net::Log("menu: drawing from PostRender faulted -- menu drawing disabled");
     }
 }
@@ -1150,6 +1153,11 @@ void OnReceiveDrawHUD(UObject* hud, UFunction* fn, void* parms) {
 
 void Tick30() {
     if (!state().toggles.menuEnabled) return;
+    if (g_postRenderDead.load(std::memory_order_relaxed)) {
+        g_open = false;
+        g_filterKeys.store(false, std::memory_order_relaxed);
+        return;
+    }
     if (IsProcessForeground()) EnsureKeyFilter();
     HandleInput();
     g_filterKeys.store(g_open, std::memory_order_relaxed);
@@ -1182,7 +1190,9 @@ void Tick2() {
 
 void Reset() {
     g_coopBtnShown = false;
-    g_filterKeys.store(g_open, std::memory_order_relaxed);
+    g_open = false;
+    g_editing = false;
+    g_filterKeys.store(false, std::memory_order_relaxed);
     SyncTitleMenuVisibility(false);
 }
 
