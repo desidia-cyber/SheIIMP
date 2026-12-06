@@ -957,7 +957,9 @@ void Boot() {
     // Recovery: if the puppet actor is destroyed/unloaded while in Phase::Sync
     // (e.g. after a guest wipe respawn + far teleport without a full world reset),
     // re-summon it instead of staying invisible (puppet=none) for the rest of the run.
-    if (ph == Phase::Sync && !Valid(P().actor)) {
+    // Not while loading / settling: a world change frees the puppet one or two ticks
+    // before OnWorldChanged resets us, and `summon` into a dying world is wasted at best.
+    if (ph == Phase::Sync && !Valid(P().actor) && !net::LocalHold() && !net::WorldSettle()) {
         ue::UObject* pawn = net::Pawn();
         if (Valid(pawn) && net::FullName(pawn).find(kPlayerCharClass) != std::string::npos) {
             net::Log("puppet lost in Phase::Sync -- re-summoning");
@@ -969,6 +971,10 @@ void Boot() {
             P().appliedBody.clear();
             ResetAnimationState();
             coop::puppet_plus::Reset();
+            // The peer's weapons/look were built on the lost body: drop that cache (pointers
+            // only, as on a world change) so the new puppet is dressed and armed again --
+            // without it appear::Tick2 saw weaponsApplied == want and left it unarmed.
+            coop::appear::Reset();
             net::EnterPhase(Phase::Summon);
         }
     }
