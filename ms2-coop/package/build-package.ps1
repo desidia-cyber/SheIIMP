@@ -1,5 +1,5 @@
-# Build the standalone v1.1.13 friend-installable co-op package (drop-in dxgi.dll: no UE4SS, no Python relay).
-#   .\build-package.ps1                 -> dist\ms2-coop-v1.1.13-<date>.zip
+# Build the standalone v1.1.14 friend-installable co-op package (drop-in dxgi.dll: no UE4SS, no Python relay).
+#   .\build-package.ps1                 -> dist\ms2-coop-v1.1.14-<date>.zip
 # Assembling: native\build\dxgi.dll, Install.ps1, README.md.
 
 param(
