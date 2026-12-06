@@ -163,6 +163,8 @@ void SyncNativeWeapon(UObject* pup) {
 
 }  // namespace
 
+bool g_foleyBodyReapplied = false;
+
 void Tick2() {
     if (!state().toggles.puppetPlus) return;
     UObject* pup = puppet::Actor();
@@ -171,6 +173,7 @@ void Tick2() {
         g_mmLinked = false;
         g_capsuleConfigured = false;
         g_foleyEnabled = false;
+        g_foleyBodyReapplied = false;
         g_equippedWeaponClass.clear();
         return;
     }
@@ -179,11 +182,16 @@ void Tick2() {
         g_mmLinked = false;
         g_capsuleConfigured = false;
         g_foleyEnabled = false;
+        g_foleyBodyReapplied = false;
         g_equippedWeaponClass.clear();
         ConfigureCapsule(pup);
         EnableFoley(pup);
         net::Log("puppet_plus: configured puppet %s (capsule=%d foley=%d)",
                  ue::GetName(pup).c_str(), g_capsuleConfigured ? 1 : 0, g_foleyEnabled ? 1 : 0);
+    }
+    if (!g_foleyBodyReapplied && puppet::BodyReady()) {
+        g_foleyBodyReapplied = true;
+        EnableFoley(pup);
     }
     if (!g_mmLinked && puppet::BodyReady()) {
         TryLinkMotionMatching(pup);
@@ -196,6 +204,7 @@ void Reset() {
     g_mmLinked = false;
     g_capsuleConfigured = false;
     g_foleyEnabled = false;
+    g_foleyBodyReapplied = false;
     g_equippedWeaponClass.clear();
 }
 

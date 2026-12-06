@@ -1442,10 +1442,12 @@ bool CollectItemDrops(UObject* a, std::vector<DropItem>* out) {
     });
 
     // 2. ItemDropTable inside the inline death-data struct.
+    // Validate float weights against reasonable bounds (not denormal/NaN/huge) so an
+    // 8-byte double's low 32 bits cannot be mistaken for a 4-byte float weight.
     const std::int32_t base = ue::PropOffset(a, "CharacterDeathData");
     if (base >= 0 && out->size() < kMaxItems) {
         const std::uint8_t* mapAddr = reinterpret_cast<const std::uint8_t*>(a) + base + 0x10;
-        for (int valueSize : {4, 8}) {
+        for (int valueSize : {8, 4}) {
             const std::size_t before = out->size();
             ue::MapForEachRaw(mapAddr, 8, valueSize, [&](void* k, void* v) {
                 UObject* cls = nullptr;
@@ -1460,10 +1462,10 @@ bool CollectItemDrops(UObject* a, std::vector<DropItem>* out) {
                         ue::ReadMem(v, &w, sizeof(w));
                     }
                 }
-                add(cls, w);
+                if (std::isfinite(w) && w > 1e-4 && w <= 10000.0) add(cls, w);
                 return out->size() < kMaxItems;
             });
-            if (out->size() > before) break;   // the size that produced rows is the right one
+            if (out->size() > before) break;   // the size that produced valid rows is the right one
         }
     }
     if (!out->empty()) {

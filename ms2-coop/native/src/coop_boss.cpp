@@ -1237,7 +1237,7 @@ void Reset() {
     B.pending.clear();
     B.retries.clear();
     B.appliedPhase.Clear();
-    B.seenSeq.Clear();
+    // B.seenSeq survives local world Reset: PeerRestarted clears it.
     g_peerFights.clear();
     // localSeq survives: the peer keeps what it has seen from us across our own
     // world changes, so counting from 1 again would get our events dropped

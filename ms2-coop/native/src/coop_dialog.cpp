@@ -750,13 +750,20 @@ std::vector<ue::UObject*> NodeChildren(ue::UObject* n) {
     return out;
 }
 
+std::string SpeechTextOf(ue::UObject* n) {
+    if (!Valid(n)) return {};
+    const i32 off = ue::PropOffset(n, "Text");
+    if (off < 0) return {};   // not a speech node (e.g. DlgNode_Selector / DlgNode_End)
+    return TextAt(reinterpret_cast<std::uint8_t*>(n) + off);
+}
+
 // The node that actually SPEAKS: DLG_HubCultist02_Greeting's node 0 is a
 // DlgNode_Selector with two children and no text at all (measured: "line=- voice=-"),
 // so a listener has to follow the edges to the first node that carries a line.
 ue::UObject* SpeechNodeFor(ue::UObject* asset, int nodeIndex, int depth = 0) {
     ue::UObject* n = AssetNode(asset, nodeIndex);
     if (!Valid(n) || depth > 4) return n;
-    const std::string line = TextAt(reinterpret_cast<std::uint8_t*>(n) + kSpeechText);
+    const std::string line = SpeechTextOf(n);
     ue::UObject* snd = nullptr;
     ue::Get<ue::UObject*>(n, "SoundWave", snd);
     if (!line.empty() || Valid(snd)) return n;
@@ -765,14 +772,14 @@ ue::UObject* SpeechNodeFor(ue::UObject* asset, int nodeIndex, int depth = 0) {
         if (!Valid(c)) continue;
         ue::UObject* deeper = SpeechNodeFor(asset, -1, depth);   // placeholder, unused
         (void)deeper;
-        const std::string cl = TextAt(reinterpret_cast<std::uint8_t*>(c) + kSpeechText);
+        const std::string cl = SpeechTextOf(c);
         ue::UObject* cs = nullptr;
         ue::Get<ue::UObject*>(c, "SoundWave", cs);
         if (!cl.empty() || Valid(cs)) return c;
         // one more level (a selector inside a selector)
         for (ue::UObject* cc : NodeChildren(c)) {
             if (!Valid(cc)) continue;
-            const std::string ccl = TextAt(reinterpret_cast<std::uint8_t*>(cc) + kSpeechText);
+            const std::string ccl = SpeechTextOf(cc);
             ue::UObject* ccs = nullptr;
             ue::Get<ue::UObject*>(cc, "SoundWave", ccs);
             if (!ccl.empty() || Valid(ccs)) return cc;
@@ -790,7 +797,7 @@ bool NodeLine(ue::UObject* asset, int nodeIndex, std::string* speaker, std::stri
     if (voice) voice->clear();
     ue::UObject* n = SpeechNodeFor(asset, nodeIndex);
     if (!n) return false;
-    if (line) *line = Clean(TextAt(reinterpret_cast<std::uint8_t*>(n) + kSpeechText), 220);
+    if (line) *line = Clean(SpeechTextOf(n), 220);
     if (speaker) {
         const i32 off = ue::PropOffset(n, "SubtitleSpeakerName");
         if (off >= 0) {
@@ -1180,6 +1187,8 @@ void HideSubtitle() {
         }
         bool removed = false;
         if (Valid(g_subCreated) && g_subCreated.Get() == w) {
+            Fn deact(w, "DeactivateWidget");
+            if (deact.ok()) deact.run();
             Fn rm(w, "RemoveFromParent");
             removed = rm.ok() && rm.run();
         }
@@ -1589,6 +1598,10 @@ void Reset() {
     g_dlgSub = nullptr;
     g_cineActor = nullptr;
     g_cineSeq = -1;
+    g_cinePending = false;
+    g_cineStopPending = false;
+    g_cinePendingName.clear();
+    g_cineInitiator = false;
     g_subShown = false;
     g_subText.clear();
 }
