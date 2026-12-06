@@ -364,15 +364,71 @@ void SampleLocalCutscene() {
     }
 }
 
+// [R17-LATESTREAM] A beacon the peer lit while it was not streamed in here used to be
+// dropped (the "bc" lane carries only the latest event, applied once), so it stayed
+// unlit for us.  It is now kept and lit once it has been streamed in for 2 s.  Kept
+// across our level loads, dropped when the peer restarts.  Kill switch:
+// coop\LATESTREAM_OFF.txt.
+std::unordered_map<std::string, double> g_bcLatePending;   // tail -> streamed-in since (0 = not yet)
+int g_bcLateLit = 0;
+int g_bcLateOff = -1;
+
+void LightBeaconHere(UObject* b, const std::string& tail);
+void FollowPeerFastTravel(UObject* b, const std::string& tail);
+
+void PumpLateBeacons() {
+    if (g_bcLatePending.empty()) return;
+    const double now = net::Now();
+    for (auto it = g_bcLatePending.begin(); it != g_bcLatePending.end();) {
+        UObject* b = FindBeaconByTail(it->first);
+        if (!Live(b)) {
+            it->second = 0.0;
+            ++it;
+            continue;
+        }
+        if (it->second <= 0.0) {
+            it->second = now;
+            net::Log("beacon: late-stream %s streamed in -- lighting it in 2s", it->first.c_str());
+            ++it;
+            continue;
+        }
+        if (now - it->second < 2.0) {
+            ++it;
+            continue;
+        }
+        const std::string tail = it->first;
+        it = g_bcLatePending.erase(it);
+        ++g_bcLateLit;
+        net::Log("beacon: late-stream apply: the peer lit %s [R17-LATESTREAM]", tail.c_str());
+        LightBeaconHere(b, tail);
+    }
+}
+
 void ApplyPeerBeacon(int seq, const std::string& tail, int st) {
     if (seq <= g_lastPeerBcSeq) return;
     g_lastPeerBcSeq = seq;
     if (tail.empty()) return;
 
     UObject* b = FindBeaconByTail(tail);
-    if (!Live(b)) return;
+    if (!Live(b)) {
+        if (g_bcLateOff < 0) g_bcLateOff = net::FileExists("LATESTREAM_OFF.txt") ? 1 : 0;
+        if (st == 2 && g_bcLateOff == 0 && g_bcLatePending.emplace(tail, 0.0).second) {
+            net::Log("beacon: peer lit %s: not streamed in here -- kept until it is "
+                     "[R17-LATESTREAM]", tail.c_str());
+        }
+        return;
+    }
 
     if (st == 2) {
+        g_bcLatePending.erase(tail);
+        LightBeaconHere(b, tail);
+    } else if (st == 3 && (state().local.role == "guest" || !net::FileExists("GUESTFT_OFF.txt"))) {
+        FollowPeerFastTravel(b, tail);
+    }
+}
+
+void LightBeaconHere(UObject* b, const std::string& tail) {
+    {
         // Peer lit this beacon -> light it here with the game's own functions, each only
         // when the game says it is not done yet [R12-BEACONLIT] (bIsEnabled is not the
         // lit flag: it stayed 0 on a beacon the guest had just lit).
@@ -401,7 +457,11 @@ void ApplyPeerBeacon(int seq, const std::string& tail, int st) {
             net::Log("beacon: peer lit %s -- already lit here (unlocked=%d cleansed=%d)", tail.c_str(),
                      unlocked, cleansed);
         }
-    } else if (st == 3 && (state().local.role == "guest" || !net::FileExists("GUESTFT_OFF.txt"))) {
+    }
+}
+
+void FollowPeerFastTravel(UObject* b, const std::string& tail) {
+    {
         // Peer fast-traveled to this beacon -> follow it [R13-GUESTFT: both directions]
         UObject* pawn = net::Pawn();
         const DeathState& ds = state().death;
@@ -538,11 +598,13 @@ void TickDifficultyScaling() {
 void Tick2() {
     if (!state().toggles.beaconScale) return;
     SampleLocalBeacon();
+    PumpLateBeacons();   // [R17-LATESTREAM]
     SampleLocalCutscene();
     TickDifficultyScaling();
 }
 
 void PeerRestarted() {
+    g_bcLatePending.clear();   // [R17-LATESTREAM]
     g_lastPeerBcSeq = 0;
     g_lastPeerCinSeq = 0;
     g_lastPeerPortalSeq = 0;
@@ -631,12 +693,13 @@ void OnPeerLine(const std::string& line) {
 }
 
 std::string Status() {
-    return net::Fmt("bscale=%s bc:%d/%d lit:%d unl:%d ptp:%d/%d cin:%d/%d scaled:%d active:%d tkt:%d\n",
+    return net::Fmt("bscale=%s bc:%d/%d lit:%d unl:%d ptp:%d/%d cin:%d/%d scaled:%d active:%d tkt:%d late:%d/%d\n",
                     state().toggles.beaconScale ? "on" : "off",
                     g_bcCleansedSynced, g_bcFollowCount, g_bcLitSent, g_bcUnlockSynced,
                     g_portalTx, g_portalFollow,
                     g_cinReplayed, g_cinSkipped,
-                    g_scaledCount, (int)g_scaled.size(), g_ticketsBoosted ? 1 : 0);
+                    g_scaledCount, (int)g_scaled.size(), g_ticketsBoosted ? 1 : 0,
+                    (int)g_bcLatePending.size(), g_bcLateLit);
 }
 
 }  // namespace beacon_scale

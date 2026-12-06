@@ -379,6 +379,66 @@ void ForEachMover(F&& fn) {
     }
 }
 
+// [R17-LATESTREAM] A peer puzzle/lift change whose actor is not streamed in here used
+// to be dropped for good, and its value was still recorded in g_pzlSeen -- so a hidden
+// wall / bridge / cage stayed shut when it streamed in later, and a pressure plate
+// that streamed in "not pressed" was reported back as "released" and closed the
+// peer's wall.  The latest wanted state is now kept per actor and applied once the
+// actor has been streamed in for kLateSettle seconds; our own sampling of that actor
+// waits until then.  Kept across our level loads (actor names survive them), dropped
+// when the peer restarts.  coop\LATESTREAM_OFF.txt: the old drop-on-miss behaviour.
+struct PzlPending {
+    int kind = 0;
+    int val = 0;
+    double at = 0.0;
+    double liveSince = 0.0;   // 0 = not streamed in here (yet)
+};
+std::unordered_map<std::string, PzlPending> g_pzlPending;
+int g_pzlLate = 0;
+int g_lateOff = -1;
+constexpr double kLateSettle = 2.0;
+
+bool LateOff() {
+    if (g_lateOff < 0) {
+        g_lateOff = net::FileExists("LATESTREAM_OFF.txt") ? 1 : 0;
+        if (g_lateOff) net::Log("partb: LATESTREAM_OFF.txt present -- late-stream puzzle sync off");
+    }
+    return g_lateOff == 1;
+}
+
+// kinds whose value is a state worth applying late (3 spawner and 7 bell are
+// one-off events: replaying them minutes later would be wrong)
+bool PzlStateKind(int kind) {
+    return kind == 1 || kind == 2 || kind == 4 || kind == 5 || kind == 6;
+}
+
+bool PzlPendingHere(const std::string& tail) {
+    return !g_pzlPending.empty() && g_pzlPending.count(tail) != 0;
+}
+
+UObject* FindPzlTarget(int kind, const std::string& tail) {
+    if (tail.empty()) return nullptr;
+    if (kind == 4) {
+        UObject* hit = nullptr;
+        ForEachMover([&](UObject* mv) {
+            if (!hit && net::Tail(mv) == tail) hit = mv;
+        });
+        return hit;
+    }
+    const char* cls = kind == 1   ? "BP_PressurePlateOpenDoor_C"
+                      : kind == 2 ? "BP_HiddenWall_C"
+                      : kind == 3 ? "BP_Spawner_C"
+                      : kind == 5 ? "BP_Vlas_Cage_01_C"
+                      : kind == 6 ? "BP_MakeBridgeByAttack_C"
+                      : kind == 7 ? "BP_BellBridgeActivator_C"
+                                  : nullptr;
+    if (!cls) return nullptr;
+    for (UObject* o : ue::FindAllOf(cls)) {
+        if (Live(o) && net::Tail(o) == tail) return o;
+    }
+    return nullptr;
+}
+
 // -1 when the lift cannot say
 int MoverTop(UObject* mv) {
     UFunction* fn = ue::FindFunction(mv, "GetLiftStateBool");
@@ -397,7 +457,7 @@ void SampleMovers(const Vec3& myLoc, double now) {
         const double dx = at.X - myLoc.X, dy = at.Y - myLoc.Y;
         if (dx * dx + dy * dy > 10000.0 * 10000.0) return;
         const std::string tail = net::Tail(mv);
-        if (tail.empty()) return;
+        if (tail.empty() || PzlPendingHere(tail)) return;   // [R17-LATESTREAM] peer ride waits
         const bool moving = ue::GetBool(mv, "IsMoving");
         const int top = MoverTop(mv);
         auto ins = g_movers.emplace(tail, MoverSeen{});
@@ -504,12 +564,48 @@ void ApplyPeerMover(const std::string& tail, bool wantTop) {
              ok ? 1 : 0);
 }
 
+void ApplyPuzzleTo(UObject* o, const std::string& tail, int kind, int val);
+
+// [R17-LATESTREAM] apply the peer states whose actors have streamed in since
+void PumpPendingPuzzles(double now) {
+    for (auto it = g_pzlPending.begin(); it != g_pzlPending.end();) {
+        PzlPending& p = it->second;
+        UObject* o = (p.kind == 4 && LiftOff()) ? nullptr : FindPzlTarget(p.kind, it->first);
+        if (!o) {
+            p.liveSince = 0.0;
+            ++it;
+            continue;
+        }
+        if (p.liveSince <= 0.0) {
+            p.liveSince = now;
+            net::Log("partb: late-stream %s streamed in -- the peer's kind=%d val=%d applies in %.0fs",
+                     it->first.c_str(), p.kind, p.val, kLateSettle);
+            ++it;
+            continue;
+        }
+        if (now - p.liveSince < kLateSettle) {
+            ++it;
+            continue;
+        }
+        const std::string tail = it->first;
+        const int kind = p.kind, val = p.val;
+        const double waited = now - p.at;
+        it = g_pzlPending.erase(it);
+        g_pzlSeen[tail] = val;
+        ++g_pzlLate;
+        net::Log("partb: late-stream apply %s kind=%d val=%d (the peer's change is %.0fs old) [R17-LATESTREAM]",
+                 tail.c_str(), kind, val, waited);
+        ApplyPuzzleTo(o, tail, kind, val);
+    }
+}
+
 void SamplePuzzlesAndSpawners() {
     if (!state().peer.present) return;
     UObject* pawn = net::Pawn();
     if (!Live(pawn)) return;
     const Vec3 myLoc = net::Loc(pawn);
     const double now = Mono();
+    if (!g_pzlPending.empty()) PumpPendingPuzzles(now);
 
     // Non-proximity BP_Spawner_C horde packs near local player
     // [R12-SPAWNRANGE] a boss arena's spawner can sit well away from its intro trigger:
@@ -543,7 +639,7 @@ void SamplePuzzlesAndSpawners() {
     for (UObject* pp : ue::FindAllOf("BP_PressurePlateOpenDoor_C")) {
         if (!Live(pp) || Dist(myLoc, net::Loc(pp)) > 3500.0) continue;
         const std::string tail = net::Tail(pp);
-        if (tail.empty()) continue;
+        if (tail.empty() || PzlPendingHere(tail)) continue;   // [R17-LATESTREAM]
         int val = ue::GetBool(pp, "Opened") ? 1 : 0;
         auto it = g_pzlSeen.find(tail);
         if (it == g_pzlSeen.end()) {
@@ -576,7 +672,7 @@ void SamplePuzzlesAndSpawners() {
     for (UObject* hw : ue::FindAllOf("BP_HiddenWall_C")) {
         if (!Live(hw) || Dist(myLoc, net::Loc(hw)) > 4500.0) continue;
         const std::string tail = net::Tail(hw);
-        if (tail.empty()) continue;
+        if (tail.empty() || PzlPendingHere(tail)) continue;   // [R17-LATESTREAM]
         int val = ue::GetBool(hw, "AlreadyRevealed") ? 1 : 0;
         auto it = g_pzlSeen.find(tail);
         if (it == g_pzlSeen.end()) {
@@ -592,7 +688,7 @@ void SamplePuzzlesAndSpawners() {
     for (UObject* mb : ue::FindAllOf("BP_MakeBridgeByAttack_C")) {
         if (!Live(mb) || Dist(myLoc, net::Loc(mb)) > 4500.0) continue;
         const std::string tail = net::Tail(mb);
-        if (tail.empty()) continue;
+        if (tail.empty() || PzlPendingHere(tail)) continue;   // [R17-LATESTREAM]
         int val = ue::GetBool(mb, "SavedBridge") ? 1 : 0;
         auto it = g_pzlSeen.find(tail);
         if (it == g_pzlSeen.end()) {
@@ -641,7 +737,7 @@ void SamplePuzzlesAndSpawners() {
     for (UObject* vc : ue::FindAllOf("BP_Vlas_Cage_01_C")) {
         if (!Live(vc) || Dist(myLoc, net::Loc(vc)) > 4500.0) continue;
         const std::string tail = net::Tail(vc);
-        if (tail.empty()) continue;
+        if (tail.empty() || PzlPendingHere(tail)) continue;   // [R17-LATESTREAM]
         int val = ue::GetBool(vc, "IsOpen") ? 1 : 0;
         auto it = g_pzlSeen.find(tail);
         if (it == g_pzlSeen.end()) {
@@ -703,109 +799,108 @@ void ApplyPeerNightMode(int seq, int wantNight) {
     }
 }
 
-void ApplyPeerPuzzle(int seq, const std::string& tail, int kind, int val) {
-    if (seq <= g_lastRxPzlSeq || tail.empty()) return;
-    g_lastRxPzlSeq = seq;
-    g_pzlSeen[tail] = val;
-
+void ApplyPuzzleTo(UObject* o, const std::string& tail, int kind, int val) {
+    if (!Live(o)) return;
     if (kind == 1) {
         // S33: Replay pressure plate door open/close using the real UFunctions
-        for (UObject* pp : ue::FindAllOf("BP_PressurePlateOpenDoor_C")) {
-            if (!Live(pp) || net::Tail(pp) != tail) continue;
-            const bool wantOpen = (val != 0);
-            if (ue::GetBool(pp, "Opened") == wantOpen) return;
-            ue::SetBool(pp, "Opened", wantOpen);
-            const char* fnName = wantOpen ? "RaiseWall" : "CloseWall";
-            if (UFunction* fn = ue::FindFunction(pp, fnName)) {
-                ue::Params p(fn);
-                ue::Call(pp, fn, p.data());
-            }
-            ++g_pzlRx;
-            net::Log("partb: replayed BP_PressurePlateOpenDoor_C::%s on %s", fnName, tail.c_str());
-            return;
+        const bool wantOpen = (val != 0);
+        if (ue::GetBool(o, "Opened") == wantOpen) return;
+        ue::SetBool(o, "Opened", wantOpen);
+        const char* fnName = wantOpen ? "RaiseWall" : "CloseWall";
+        if (UFunction* fn = ue::FindFunction(o, fnName)) {
+            ue::Params p(fn);
+            ue::Call(o, fn, p.data());
         }
+        ++g_pzlRx;
+        net::Log("partb: replayed BP_PressurePlateOpenDoor_C::%s on %s", fnName, tail.c_str());
     } else if (kind == 2 && val == 1) {
         // Hidden / Illusory wall reveal (BP_HiddenWall_C::SolutionTriggered + DisableCollision)
-        for (UObject* hw : ue::FindAllOf("BP_HiddenWall_C")) {
-            if (!Live(hw) || net::Tail(hw) != tail) continue;
-            if (ue::GetBool(hw, "AlreadyRevealed")) return;
-            if (UFunction* fn = ue::FindFunction(hw, "SolutionTriggered")) {
-                ue::Params p(fn);
-                ue::Call(hw, fn, p.data());
-            }
-            if (!ue::GetBool(hw, "AlreadyRevealed")) {
-                ue::SetBool(hw, "AlreadyRevealed", true);
-                if (UFunction* fnDis = ue::FindFunction(hw, "DisableCollision")) {
-                    ue::Params pd(fnDis);
-                    ue::Call(hw, fnDis, pd.data());
-                }
-            }
-            ++g_pzlRx;
-            net::Log("partb: replayed BP_HiddenWall_C::SolutionTriggered on %s", tail.c_str());
-            return;
+        if (ue::GetBool(o, "AlreadyRevealed")) return;
+        if (UFunction* fn = ue::FindFunction(o, "SolutionTriggered")) {
+            ue::Params p(fn);
+            ue::Call(o, fn, p.data());
         }
+        if (!ue::GetBool(o, "AlreadyRevealed")) {
+            ue::SetBool(o, "AlreadyRevealed", true);
+            if (UFunction* fnDis = ue::FindFunction(o, "DisableCollision")) {
+                ue::Params pd(fnDis);
+                ue::Call(o, fnDis, pd.data());
+            }
+        }
+        ++g_pzlRx;
+        net::Log("partb: replayed BP_HiddenWall_C::SolutionTriggered on %s", tail.c_str());
     } else if (kind == 4) {
         // [R11-LIFT] val = destination (1 = top, 0 = bottom)
         ApplyPeerMover(tail, val != 0);
-        return;
     } else if (kind == 6 && val == 1) {
         // Attack-dropped bridge (BP_MakeBridgeByAttack_C::SetBridgeLocBeginPlay)
-        for (UObject* mb : ue::FindAllOf("BP_MakeBridgeByAttack_C")) {
-            if (!Live(mb) || net::Tail(mb) != tail) continue;
-            if (ue::GetBool(mb, "SavedBridge")) return;
-            ue::SetBool(mb, "SavedBridge", true);
-            if (UFunction* fn = ue::FindFunction(mb, "SetBridgeLocBeginPlay")) {
-                ue::Params p(fn);
-                ue::Call(mb, fn, p.data());
-            }
-            ++g_pzlRx;
-            net::Log("partb: replayed BP_MakeBridgeByAttack_C::SetBridgeLocBeginPlay on %s", tail.c_str());
-            return;
+        if (ue::GetBool(o, "SavedBridge")) return;
+        ue::SetBool(o, "SavedBridge", true);
+        if (UFunction* fn = ue::FindFunction(o, "SetBridgeLocBeginPlay")) {
+            ue::Params p(fn);
+            ue::Call(o, fn, p.data());
         }
+        ++g_pzlRx;
+        net::Log("partb: replayed BP_MakeBridgeByAttack_C::SetBridgeLocBeginPlay on %s", tail.c_str());
     } else if (kind == 7 && val == 1) {
         // Bell bridge activator (BP_BellBridgeActivator_C::MoveBellToOneSide)
-        for (UObject* bb : ue::FindAllOf("BP_BellBridgeActivator_C")) {
-            if (!Live(bb) || net::Tail(bb) != tail) continue;
-            // already swinging here (rung on both sides at once): a second call would
-            // send it back to the side it is leaving
-            if (ue::GetBool(bb, "BellMoving")) return;
-            g_bellEcho[tail] = Mono() + 4.0;
-            if (UFunction* fn = ue::FindFunction(bb, "MoveBellToOneSide")) {
-                ue::Params p(fn);
-                ue::Call(bb, fn, p.data());
-            }
-            ++g_pzlRx;
-            net::Log("partb: replayed BP_BellBridgeActivator_C::MoveBellToOneSide on %s", tail.c_str());
-            return;
+        // already swinging here (rung on both sides at once): a second call would
+        // send it back to the side it is leaving
+        if (ue::GetBool(o, "BellMoving")) return;
+        g_bellEcho[tail] = Mono() + 4.0;
+        if (UFunction* fn = ue::FindFunction(o, "MoveBellToOneSide")) {
+            ue::Params p(fn);
+            ue::Call(o, fn, p.data());
         }
+        ++g_pzlRx;
+        net::Log("partb: replayed BP_BellBridgeActivator_C::MoveBellToOneSide on %s", tail.c_str());
     } else if (kind == 5 && val == 1) {
         // Vlas's cage at Lone Spire (BP_Vlas_Cage_01_C.IsOpen)
-        for (UObject* vc : ue::FindAllOf("BP_Vlas_Cage_01_C")) {
-            if (!Live(vc) || net::Tail(vc) != tail) continue;
-            if (ue::GetBool(vc, "IsOpen")) return;
-            ue::SetBool(vc, "IsOpen", true);
-            if (UFunction* fn = ue::FindFunction(vc, "GrishaCageDoorUnlocked__DelegateSignature")) {
-                ue::Params p(fn);
-                ue::Call(vc, fn, p.data());
-            }
-            ++g_pzlRx;
-            net::Log("partb: synced BP_Vlas_Cage_01_C.IsOpen=true on %s", tail.c_str());
-            return;
+        if (ue::GetBool(o, "IsOpen")) return;
+        ue::SetBool(o, "IsOpen", true);
+        if (UFunction* fn = ue::FindFunction(o, "GrishaCageDoorUnlocked__DelegateSignature")) {
+            ue::Params p(fn);
+            ue::Call(o, fn, p.data());
         }
+        ++g_pzlRx;
+        net::Log("partb: synced BP_Vlas_Cage_01_C.IsOpen=true on %s", tail.c_str());
     } else if (kind == 3 && val == 1) {
-        for (UObject* sp : ue::FindAllOf("BP_Spawner_C")) {
-            if (!Live(sp) || net::Tail(sp) != tail) continue;
-            UObject* spawned = nullptr;
-            if (ue::Get<UObject*>(sp, "SpawnedEnemy", spawned) && Live(spawned)) return;
-            if (UFunction* fn = ue::FindFunction(sp, "CustomSpawnMe")) {
-                ue::Params p(fn);
-                ue::Call(sp, fn, p.data());
-                ++g_pzlRx;
-                net::Log("partb: replayed BP_Spawner_C::CustomSpawnMe on %s", tail.c_str());
-            }
-            return;
+        UObject* spawned = nullptr;
+        if (ue::Get<UObject*>(o, "SpawnedEnemy", spawned) && Live(spawned)) return;
+        if (UFunction* fn = ue::FindFunction(o, "CustomSpawnMe")) {
+            ue::Params p(fn);
+            ue::Call(o, fn, p.data());
+            ++g_pzlRx;
+            net::Log("partb: replayed BP_Spawner_C::CustomSpawnMe on %s", tail.c_str());
         }
     }
+}
+
+void ApplyPeerPuzzle(int seq, const std::string& tail, int kind, int val) {
+    if (seq <= g_lastRxPzlSeq || tail.empty()) return;
+    g_lastRxPzlSeq = seq;
+    if (kind == 4 && LiftOff()) return;
+
+    UObject* o = FindPzlTarget(kind, tail);
+    // [R17-LATESTREAM] not streamed in here: keep the state for when it is (one-off
+    // events, and the kill switch, keep the old drop with the value recorded)
+    if (!o && PzlStateKind(kind) && (kind == 1 || kind == 4 || val == 1) && !LateOff()) {
+        PzlPending& p = g_pzlPending[tail];
+        p.kind = kind;
+        p.val = val;
+        p.at = Mono();
+        p.liveSince = 0.0;
+        net::Log("partb: peer kind=%d val=%d on %s: not streamed in here -- kept until it is "
+                 "[R17-LATESTREAM]", kind, val, tail.c_str());
+        return;
+    }
+    g_pzlPending.erase(tail);   // a newer change reached a streamed-in actor
+    g_pzlSeen[tail] = val;
+    if (!o) {
+        if (kind == 4) ApplyPeerMover(tail, val != 0);   // logs the "not streamed in" counts
+        return;
+    }
+    ApplyPuzzleTo(o, tail, kind, val);
 }
 
 // ---------------------------------------------------------------------------
@@ -1668,6 +1763,7 @@ void Tick2() {
 }
 
 void PeerRestarted() {
+    g_pzlPending.clear();   // [R17-LATESTREAM] the peer's world starts over
     g_lastPeerBsaSeq = 0;
     g_lastPeerNmSeq = 0;
     g_lastRxPzlSeq = 0;
@@ -1892,7 +1988,7 @@ void OnPeerLine(const std::string& line) {
 }
 
 std::string Status() {
-    return net::Fmt("partb=%s pulls:%d quirks:%d dng:%d pzl:%d/%d abl:%d seal:%s ngp:%d/%d/%d nm:%d/%d lift:%d/%d/%d mb:%d/%d ufp:%d/%d shp:%d/%d eab:%d/%d/%d pst:%d\n",
+    return net::Fmt("partb=%s pulls:%d quirks:%d dng:%d pzl:%d/%d abl:%d seal:%s ngp:%d/%d/%d nm:%d/%d lift:%d/%d/%d mb:%d/%d ufp:%d/%d shp:%d/%d eab:%d/%d/%d pst:%d late:%d/%d\n",
                     state().toggles.partB ? "on" : "off",
                     g_bossPulls, g_bossQuirksSynced, g_dngSynced,
                     g_pzlTx, g_pzlRx, g_ablSynced,
@@ -1901,7 +1997,8 @@ std::string Status() {
                     g_nmState, g_nmSynced, g_liftTx, g_liftRx, g_liftSkip,
                     g_mbUnlocked, g_mbSynced, g_ufpOpen, g_ufpSynced,
                     g_shopTx, g_shopRx,
-                    g_eabStateSynced, g_eabEvTx, g_eabEvRx, g_postureSynced);
+                    g_eabStateSynced, g_eabEvTx, g_eabEvRx, g_postureSynced,
+                    static_cast<int>(g_pzlPending.size()), g_pzlLate);
 }
 
 bool OnCommand(const std::string& cmd, const std::string& rest) {
