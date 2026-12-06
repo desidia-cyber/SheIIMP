@@ -400,8 +400,9 @@ void DismissDeathScreen(const char* why) {
 
     for (UObject* w : ue::FindAllOf("WBP_DeathScreen_C")) {
         if (!ue::IsValid(w)) continue;
-        // UUserWidget::RemoveFromParent -- the widget leaves the viewport, which is
-        // all "do not show a death screen" means.  It does not touch the actor.
+        // Deactivate CommonActivatableWidget before RemoveFromParent so UE5
+        // CommonUI's action router never stays stuck on a removed widget.
+        CallVoid(w, "DeactivateWidget");
         const bool ok = CallVoid(w, "RemoveFromParent");
         if (!g_screenLogged || !ok) {
             g_screenLogged = ok;
@@ -416,6 +417,7 @@ void DismissDeathScreen(const char* why) {
             if (!ue::IsValid(w)) continue;
             bool inVp = false;
             if (!CallBool(w, "IsInViewport", &inVp) || !inVp) continue;
+            CallVoid(w, "DeactivateWidget");
             const bool ok = CallVoid(w, "RemoveFromParent");
             net::Log("COOP DEATH loading screen %s removed (%s) ok=%s", ue::GetName(w).c_str(), why,
                      ok ? "true" : "false");
@@ -2494,6 +2496,10 @@ void ResolveAlive(const char* reason) {
     // joins the host (the `tp` primitive streams the far ground first).
     // Kill switch WIPETP_OFF.txt.
     if (weRespawned && wipeFollow && !net::FileExists("WIPETP_OFF.txt")) {
+        // Clear stale pre-wipe dead-enemy tails on the guest (which did not run
+        // BeginWorldReset) so freshly respawned enemies on the host mirror cleanly.
+        state().combat.deadTails.Clear();
+        state().combat.hpSeen.Clear();
         const PeerState& P = state().peer;
         UObject* self = net::Pawn();
         if (P.hasX && ue::IsValid(self)) {

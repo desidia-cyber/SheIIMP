@@ -24,7 +24,9 @@ Status values:
 
 | Feature | Status | Evidence / gaps |
 |---|---|---|
-| Puppet position, locomotion, facing | Verified | Every run (`ready=1 peerready=1`, `puppetpos`) |
+| Puppet position, locomotion, facing | Verified (fix) | Every run (`ready=1 peerready=1`, `puppetpos`). Added `Phase::Sync` puppet-loss recovery in `coop_puppet.cpp::Boot()` so a puppet unloaded/destroyed on guest wipe respawn (`puppet=none`) re-summons automatically, and cleared stale pre-wipe `deadTails`/`hpSeen` on guest wipe follow (`coop_death.cpp`). |
+| Puppet foley, Wwise audio & anim notifies | Verified (fix) | `coop_puppet_plus.cpp::EnableFoley()` activates both `SpartaCharacterFoleyComponent` (`/Script/Sparta`) and `AkComponent` (`/Script/AkAudio`), and `coop_puppet.cpp::PlayMontage()` passes `bFireNotifies=true` on initial clip seek (`0.005 < expected < 0.35s`) so early swing/dodge/footstep notifies fire. Rig-verified (`respawn_audio_verify`): `capsule=1 foley=1` on both A & B, 3 attack montages replayed cleanly on Guest B with 0 faults (live audio audibility requires a non-`-nosound` session). |
+| CommonUI widget dismissal (death/loading/popups) | Verified (code + build) | `coop_death.cpp::DismissDeathScreen()` and `coop_equip.cpp::ClosePopups()` now call `DeactivateWidget()` before `RemoveFromParent()` so UE5 CommonUI's action router never stays stuck on a removed widget. |
 | Shell body, weapons, look | Verified | `peerbody`/`peerwpn`/`lookapplied` match in sync files; R8 shells report |
 | Ranged shots, transformations, clones | Verified | Counter `fx prj/xform/cln` A→B: `r10_ranged_xform_clone_v2` |
 | Lute play, slide/skydive rotation | Verified | Counter `fx lute/srot`: `bugfix_verify2` |
