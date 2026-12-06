@@ -34,6 +34,7 @@
 
 #pragma comment(lib, "user32.lib")
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -41,6 +42,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -607,14 +609,40 @@ HMODULE ResolveSteamModule(bool* usedRne, std::string* err) {
     }
 
     if (!wd.empty()) {
-        const std::wstring steamDirs[] = {
-            wd + L"\\..\\..\\..\\Engine\\Binaries\\ThirdParty\\Steamworks\\Steamv165\\Win64",
-            wd + L"\\..\\..\\..\\Sparta\\Engine\\Binaries\\ThirdParty\\Steamworks\\Steamv165\\Win64",
-            wd + L"\\..\\..\\..\\Engine\\Binaries\\ThirdParty\\Steamworks\\Steamv157\\Win64",
-            wd + L"\\..\\..\\..\\Sparta\\Engine\\Binaries\\ThirdParty\\Steamworks\\Steamv157\\Win64",
-            wd + L"\\..\\..\\..\\Engine\\Binaries\\ThirdParty\\Steamworks\\Steamv151\\Win64",
-            wd + L"\\..\\..\\..\\Sparta\\Engine\\Binaries\\ThirdParty\\Steamworks\\Steamv151\\Win64",
+        // Collect candidate Steamworks directories: check exe dir / MS2Coop first
+        // for .rne, plus dynamically enumerate all Steamv*\Win64 folders under
+        // Engine\Binaries\ThirdParty\Steamworks (newest version first).
+        std::vector<std::wstring> steamDirs;
+        const std::wstring swRoots[] = {
+            wd + L"\\..\\..\\..\\Engine\\Binaries\\ThirdParty\\Steamworks",
+            wd + L"\\..\\..\\..\\Sparta\\Engine\\Binaries\\ThirdParty\\Steamworks",
         };
+        for (const std::wstring& root : swRoots) {
+            WIN32_FIND_DATAW fd{};
+            HANDLE fh = FindFirstFileW((root + L"\\Steamv*").c_str(), &fd);
+            if (fh != INVALID_HANDLE_VALUE) {
+                std::vector<std::wstring> vers;
+                do {
+                    if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                        vers.push_back(root + L"\\" + fd.cFileName + L"\\Win64");
+                    }
+                } while (FindNextFileW(fh, &fd));
+                FindClose(fh);
+                // Sort descending so newest Steamv* (e.g. Steamv165) is tried first.
+                std::sort(vers.begin(), vers.end(), std::greater<std::wstring>());
+                for (const std::wstring& v : vers) steamDirs.push_back(v);
+            }
+        }
+        // Fallback explicit paths + exe dir (some repacks put steam_api64.rne next to the exe).
+        steamDirs.push_back(wd + L"\\..\\..\\..\\Engine\\Binaries\\ThirdParty\\Steamworks\\Steamv165\\Win64");
+        steamDirs.push_back(wd + L"\\..\\..\\..\\Sparta\\Engine\\Binaries\\ThirdParty\\Steamworks\\Steamv165\\Win64");
+        steamDirs.push_back(wd + L"\\..\\..\\..\\Engine\\Binaries\\ThirdParty\\Steamworks\\Steamv157\\Win64");
+        steamDirs.push_back(wd + L"\\..\\..\\..\\Sparta\\Engine\\Binaries\\ThirdParty\\Steamworks\\Steamv157\\Win64");
+        steamDirs.push_back(wd + L"\\..\\..\\..\\Engine\\Binaries\\ThirdParty\\Steamworks\\Steamv151\\Win64");
+        steamDirs.push_back(wd + L"\\..\\..\\..\\Sparta\\Engine\\Binaries\\ThirdParty\\Steamworks\\Steamv151\\Win64");
+        steamDirs.push_back(wd + L"\\MS2Coop");
+        steamDirs.push_back(wd);
+
         for (const std::wstring& dir : steamDirs) {
             const std::wstring rnePath = dir + L"\\steam_api64.rne";
             const std::wstring dllPath = dir + L"\\steam_api64.dll";
@@ -638,8 +666,19 @@ HMODULE ResolveSteamModule(bool* usedRne, std::string* err) {
             }
 
             // Only steam_api64.dll is present (no steam_api64.rne in the same folder).
-            // Reuse the game's already-loaded steam_api64.dll if present, otherwise load it.
+            // Reuse the game's already-loaded steam_api64.dll only if it is NOT an
+            // emulator DLL (cracked/non-Steam builds often replace steam_api64.dll
+            // with Goldberg/RUNE without leaving a .rne copy).
             HMODULE m = GetModuleHandleW(L"steam_api64.dll");
+            if (m) {
+                wchar_t modPath[MAX_PATH] = {};
+                const DWORD n = GetModuleFileNameW(m, modPath, MAX_PATH);
+                if (n > 0 && IsEmulatorDll(std::wstring(modPath, n))) {
+                    ms2::Logf("steam: loaded steam_api64.dll is an emulator (%s) -- skipping",
+                              WideToUtf8(std::wstring(modPath, n)).c_str());
+                    m = nullptr;
+                }
+            }
             if (!m && !IsEmulatorDll(dllPath)) {
                 m = LoadLibraryW(dllPath.c_str());
             }
@@ -650,15 +689,28 @@ HMODULE ResolveSteamModule(bool* usedRne, std::string* err) {
         }
     }
 
-    // Fallback: already-loaded steam_api64.dll or local MS2Coop override
+    // Fallback: already-loaded non-emulator steam_api64.dll or local MS2Coop override
     HMODULE m = GetModuleHandleW(L"steam_api64.dll");
+    bool sawEmulator = false;
+    if (m) {
+        wchar_t modPath[MAX_PATH] = {};
+        const DWORD n = GetModuleFileNameW(m, modPath, MAX_PATH);
+        if (n > 0 && IsEmulatorDll(std::wstring(modPath, n))) {
+            sawEmulator = true;
+            m = nullptr;
+        }
+    }
     if (!m && !wd.empty()) {
         const std::wstring cands[] = {
             wd + L"\\MS2Coop\\steam_api64.dll",
             wd + L"\\steam_api64.dll",
         };
         for (const std::wstring& c : cands) {
-            if (FileExistsW(c) && !IsEmulatorDll(c)) {
+            if (FileExistsW(c)) {
+                if (IsEmulatorDll(c)) {
+                    sawEmulator = true;
+                    continue;
+                }
                 m = LoadLibraryW(c.c_str());
                 if (m) {
                     ms2::Logf("steam: using fallback %s", WideToUtf8(c).c_str());
@@ -668,7 +720,9 @@ HMODULE ResolveSteamModule(bool* usedRne, std::string* err) {
         }
     }
     if (!m && err) {
-        *err = "steam_api64.dll / steam_api64.rne not found (launch via Steam or check Steamworks Win64 folder)";
+        *err = sawEmulator
+            ? "steam_api64.dll is an emulator (put real Valve steam_api64.dll in MS2Coop\\ or use LAN/ZeroTier)"
+            : "steam_api64.dll / steam_api64.rne not found (launch via Steam or check Steamworks Win64 folder)";
     }
     return m;
 }
@@ -857,10 +911,15 @@ void RunSteamThread(Config cfg, bool isHost) {
 
     std::mutex reqMu, failMu;
     std::vector<uint64_t> reqQ, failQ;
+    // SteamNetworkingMessagesSessionRequest_t = 136 B (SteamNetworkingIdentity)
+    // SteamNetworkingMessagesSessionFailed_t  = 696 B (SteamNetConnectionInfo_t)
     SteamCb reqCb{&kCbVtable, 0, {0,0,0}, 1251, 136, 0, &reqMu, &reqQ};
-    SteamCb failCb{&kCbVtable, 0, {0,0,0}, 1252, 136, 0, &failMu, &failQ};
+    SteamCb failCb{&kCbVtable, 0, {0,0,0}, 1252, 696, 0, &failMu, &failQ};
     api.registerCb(&reqCb, 1251);
     api.registerCb(&failCb, 1252);
+
+    ms2::Logf("steam: ready app=%u me=%llu role=%s code=%s",
+              api.appId, (unsigned long long)me, isHost ? "host" : "guest", key.substr(0, 8).c_str());
 
     uint64_t lobby = 0;
     uint64_t peerId = 0;
@@ -872,6 +931,7 @@ void RunSteamThread(Config cfg, bool isHost) {
         if (!WaitApiCall(api, call, 513, buf, sizeof(buf), 20000, &err)) {
             api.unregisterCb(&failCb); api.unregisterCb(&reqCb);
             SetStatus(kStateError, err);
+            ms2::Logf("steam: createLobby failed: %s", err.c_str());
             return;
         }
         int32_t res = 0;
@@ -880,14 +940,18 @@ void RunSteamThread(Config cfg, bool isHost) {
         if (res != 1 || !lobby) {
             api.unregisterCb(&failCb); api.unregisterCb(&reqCb);
             SetStatus(kStateError, "Steam could not create lobby");
+            ms2::Logf("steam: createLobby result=%d lobby=%llu", res, (unsigned long long)lobby);
             return;
         }
         api.setLobbyData(api.mm, lobby, "ms2", "1");
         api.setLobbyData(api.mm, lobby, "k", key.c_str());
+        ms2::Logf("steam: lobby created id=%llu (code %s)", (unsigned long long)lobby, key.substr(0, 8).c_str());
         SetStatus(kStateWaiting, "Hosting on Steam (code " + key.substr(0, 8) + ") -- waiting for partner");
     } else {
         SetStatus(kStateWaiting, "Searching Steam lobby (code " + key.substr(0, 8) + ")...");
+        int searchTries = 0;
         while (!g_stop.load(std::memory_order_relaxed) && !lobby) {
+            ++searchTries;
             api.filterString(api.mm, "ms2", "1", 0);
             api.filterString(api.mm, "k", key.c_str(), 0);
             api.filterDistance(api.mm, 3); // Worldwide
@@ -897,6 +961,9 @@ void RunSteamThread(Config cfg, bool isHost) {
             if (WaitApiCall(api, call, 510, buf, sizeof(buf), 10000, &err)) {
                 int32_t n = 0;
                 std::memcpy(&n, buf, 4);
+                if (searchTries == 1 || n > 0 || (searchTries % 10) == 0) {
+                    ms2::Logf("steam: lobby search #%d -> %d match(es)", searchTries, n);
+                }
                 for (int i = 0; i < n; ++i) {
                     uint64_t cand = api.lobbyByIndex(api.mm, i);
                     uint64_t owner = api.lobbyOwner(api.mm, cand);
@@ -910,11 +977,15 @@ void RunSteamThread(Config cfg, bool isHost) {
                             api.acceptSession(api.msgs, &id);
                             api.sendMsg(api.msgs, &id, "KA", 2, kSendUnreliableNoNagleRestart, kChCtrl);
                             const char* fn = api.friendName(api.friends, peerId);
+                            ms2::Logf("steam: joined lobby=%llu host=%llu (%s)",
+                                      (unsigned long long)lobby, (unsigned long long)peerId, fn ? fn : "Host");
                             SetStatus(kStateConnected, std::string("Steam P2P linked: ") + (fn ? fn : "Host"), fn ? fn : "Host");
                             break;
                         }
                     }
                 }
+            } else if (searchTries == 1 || (searchTries % 10) == 0) {
+                ms2::Logf("steam: lobby search #%d failed: %s", searchTries, err.c_str());
             }
             if (!lobby) Sleep(1500);
         }
@@ -928,13 +999,31 @@ void RunSteamThread(Config cfg, bool isHost) {
     while (!g_stop.load(std::memory_order_relaxed)) {
         if (api.weStarted) api.runCallbacks();
 
-        // Accept any incoming session requests from lobby members
+        // Accept any incoming session requests from lobby members, AND proactively
+        // link when a partner enters the lobby so handshake never depends solely
+        // on callback 1251.
         if (lobby) {
             int mc = api.lobbyMemberCount(api.mm, lobby);
             auto isMember = [&](uint64_t id) {
                 for (int i = 0; i < mc; ++i) if (api.lobbyMember(api.mm, lobby, i) == id) return true;
                 return false;
             };
+            if (isHost && !peerId && mc >= 2) {
+                for (int i = 0; i < mc; ++i) {
+                    uint64_t mid = api.lobbyMember(api.mm, lobby, i);
+                    if (mid && mid != me) {
+                        SteamIdentity si = SteamIdentity::FromId(mid);
+                        api.acceptSession(api.msgs, &si);
+                        api.sendMsg(api.msgs, &si, "KA", 2, kSendUnreliableNoNagleRestart, kChCtrl);
+                        peerId = mid;
+                        lastRx = GetTickCount();
+                        const char* fn = api.friendName(api.friends, peerId);
+                        ms2::Logf("steam: host linked lobby member %llu (%s)", (unsigned long long)peerId, fn ? fn : "Partner");
+                        SetStatus(kStateConnected, std::string("Steam P2P linked: ") + (fn ? fn : "Partner"), fn ? fn : "Partner");
+                        break;
+                    }
+                }
+            }
             {
                 std::lock_guard<std::mutex> lk(reqMu);
                 for (uint64_t id : reqQ) {
@@ -943,7 +1032,9 @@ void RunSteamThread(Config cfg, bool isHost) {
                         api.acceptSession(api.msgs, &si);
                         if (!peerId) {
                             peerId = id;
+                            lastRx = GetTickCount();
                             const char* fn = api.friendName(api.friends, peerId);
+                            ms2::Logf("steam: accepted session request from %llu (%s)", (unsigned long long)peerId, fn ? fn : "Partner");
                             SetStatus(kStateConnected, std::string("Steam P2P linked: ") + (fn ? fn : "Partner"), fn ? fn : "Partner");
                         }
                     }
@@ -954,6 +1045,7 @@ void RunSteamThread(Config cfg, bool isHost) {
                 std::lock_guard<std::mutex> lk(failMu);
                 for (uint64_t id : failQ) {
                     if (id == peerId) {
+                        ms2::Logf("steam: session failed callback for %llu", (unsigned long long)peerId);
                         peerId = 0;
                         SetStatus(kStateWaiting, "Partner disconnected -- waiting...");
                     }
@@ -1016,6 +1108,8 @@ void RunSteamThread(Config cfg, bool isHost) {
         }
 
         if (peerId && (GetTickCount() - lastRx) > (DWORD)(kSilenceLimitSecs * 1000.0)) {
+            ms2::Logf("steam: partner %llu timed out (%.1fs silence)",
+                      (unsigned long long)peerId, (GetTickCount() - lastRx) / 1000.0);
             peerId = 0;
             ClearRx();
             SetStatus(kStateWaiting, "Partner timed out -- waiting...");

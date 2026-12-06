@@ -2297,7 +2297,7 @@ UObject* FindObject(const char* fullPathOrName) {
         UObject* cached = nullptr;
         std::lock_guard<std::mutex> lock(g_lookupLock);
         if (CachedHit(g_objectCache, want, now, &cached)) return cached;
-        if (NegBlocked(g_objectNeg, want, now)) return nullptr;
+        if (NegBlocked(g_objectNeg, want, now, false)) return nullptr;
     }
 
     const std::string leaf = LastSegment(want);
@@ -2336,44 +2336,44 @@ UObject* FindObject(const char* fullPathOrName) {
         bool scan = false;
         {
             std::lock_guard<std::mutex> lock(g_lookupLock);
-            scan = !NegBlocked(g_objectNeg, want, now);
+            scan = !NegBlocked(g_objectNeg, want, now, false);
         }
         if (scan) result = SlowScanObject(want, leaf, fullPath);
         // Learn the object-side FName key (see g_nameKeyOf) BEFORE taking the cache
         // lock: LearnNameKey takes it, and std::mutex is not recursive.
         if (result) LearnNameKey(leaf.c_str(), NameOf(result));
-        std::lock_guard<std::mutex> lock(g_lookupLock);
-        if (result) {
-            CacheStore(g_objectCache, want, result, now);
-            NegClear(g_objectNeg, want);
-        } else {
-            NegNote(g_objectNeg, want, now);
+        if (scan) {
+            std::lock_guard<std::mutex> lock(g_lookupLock);
+            if (result) {
+                CacheStore(g_objectCache, want, result, now);
+                NegClear(g_objectNeg, want);
+            } else {
+                NegNote(g_objectNeg, want, now);
+            }
         }
         return result;
     }
     if (!result && fullPath) {
         // A full path is never cached as a HIT (the object could be recycled), so
         // the first lookup of an existing path costs the one scan; the learn below
-        // makes the NEXT one an index query.  A path that does NOT exist used to
-        // cost that scan on every single call -- the puppet body path is asked for
-        // at 2 Hz by a module that retries, and each miss was a 150-250 ms walk of
-        // ~140 k slots plus ~91 k name resolutions.  The same negative cache the
-        // bare-name path uses fixes it: 2 s, doubling to 8 s, and any array growth
-        // re-allows the scan at once (a streaming asset appears immediately).
+        // makes the NEXT one an index query.  A path that does NOT exist uses the
+        // same 2..8 s negative backoff without growth-bypass (in an open world,
+        // GObjects grows constantly, so growthBypasses=true caused 60-160 ms
+        // rescans on every tick for missing assets).
         bool scan = false;
         {
             std::lock_guard<std::mutex> lock(g_lookupLock);
-            scan = !NegBlocked(g_objectNeg, want, now);
+            scan = !NegBlocked(g_objectNeg, want, now, false);
         }
         if (scan) {
             result = SlowScanObject(want, leaf, fullPath);
             if (result) LearnNameKey(leaf.c_str(), NameOf(result));
-        }
-        std::lock_guard<std::mutex> lock(g_lookupLock);
-        if (result) {
-            NegClear(g_objectNeg, want);   // (a full-path HIT is not cached: see above)
-        } else {
-            NegNote(g_objectNeg, want, now);
+            std::lock_guard<std::mutex> lock(g_lookupLock);
+            if (result) {
+                NegClear(g_objectNeg, want);   // (a full-path HIT is not cached: see above)
+            } else {
+                NegNote(g_objectNeg, want, now);
+            }
         }
     }
     return result;
