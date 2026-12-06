@@ -2496,10 +2496,6 @@ void ResolveAlive(const char* reason) {
     // joins the host (the `tp` primitive streams the far ground first).
     // Kill switch WIPETP_OFF.txt.
     if (weRespawned && wipeFollow && !net::FileExists("WIPETP_OFF.txt")) {
-        // Clear stale pre-wipe dead-enemy tails on the guest (which did not run
-        // BeginWorldReset) so freshly respawned enemies on the host mirror cleanly.
-        state().combat.deadTails.Clear();
-        state().combat.hpSeen.Clear();
         const PeerState& P = state().peer;
         UObject* self = net::Pawn();
         if (P.hasX && ue::IsValid(self)) {

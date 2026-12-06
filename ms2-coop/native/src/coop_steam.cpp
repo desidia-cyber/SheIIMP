@@ -977,11 +977,34 @@ void RunSteamThread(Config cfg, bool isHost) {
                 }
                 for (int i = 0; i < n; ++i) {
                     uint64_t cand = api.lobbyByIndex(api.mm, i);
+                    // [R18-STEAMJOIN] GetLobbyOwner answers only for lobbies we are a
+                    // member of: before the join it is 0, and the old `owner &&` test
+                    // skipped every lobby the search found ("1 match(es)" forever, no
+                    // join).  Join first, then read the owner.
+                    if (!cand) continue;
+                    uint64_t jcall = api.joinLobby(api.mm, cand);
+                    // LobbyEnter_t (pack 8): u64 lobby, u32 perms, bool locked, u32 response @16
+                    uint8_t jbuf[32] = {};
+                    if (!WaitApiCall(api, jcall, 504, jbuf, sizeof(jbuf), 10000, &err)) {
+                        ms2::Logf("steam: join lobby=%llu failed: %s", (unsigned long long)cand, err.c_str());
+                        continue;
+                    }
+                    uint32_t resp = 0;
+                    std::memcpy(&resp, jbuf + 16, 4);
+                    if (resp != 1) {   // k_EChatRoomEnterResponseSuccess
+                        ms2::Logf("steam: join lobby=%llu refused (EChatRoomEnterResponse=%u)",
+                                  (unsigned long long)cand, resp);
+                        continue;
+                    }
                     uint64_t owner = api.lobbyOwner(api.mm, cand);
-                    if (cand && owner && owner != me) {
-                        uint64_t jcall = api.joinLobby(api.mm, cand);
-                        uint8_t jbuf[32] = {};
-                        if (WaitApiCall(api, jcall, 504, jbuf, sizeof(jbuf), 10000, &err)) {
+                    if (!owner || owner == me) {
+                        ms2::Logf("steam: lobby=%llu has owner=%llu (none or us) -- leaving it",
+                                  (unsigned long long)cand, (unsigned long long)owner);
+                        api.leaveLobby(api.mm, cand);
+                        continue;
+                    }
+                    {
+                        {
                             lobby = cand;
                             peerId = owner;
                             SteamIdentity id = SteamIdentity::FromId(peerId);
@@ -1249,7 +1272,7 @@ void RunLanThread(Config cfg, bool isHost) {
             }
             lastRx = GetTickCount();
             if (g_state.load() != kStateConnected) {
-                SetStatus(kStateConnected, "LAN Connected", isHost ? "LAN Guest" : "LAN Host");
+                SetStatus(kStateConnected, "LAN Connected", isHost ? "LAN Guest" : "LAN Host"); ms2::Logf("lan: partner linked (%s)", isHost ? "guest" : "host");
             }
             if (isBye) {
                 if (isHost) hasPeer = false;
@@ -1261,7 +1284,7 @@ void RunLanThread(Config cfg, bool isHost) {
             }
         }
         if (hasPeer && g_state.load() == kStateConnected && (GetTickCount() - lastRx) > (DWORD)(kSilenceLimitSecs * 1000.0)) {
-            SetStatus(kStateWaiting, "LAN partner timed out...");
+            SetStatus(kStateWaiting, "LAN partner timed out..."); ms2::Logf("lan: partner timed out");
             if (isHost) hasPeer = false;
             else rxLocked = false;
             ClearRx();
@@ -1402,6 +1425,11 @@ bool StartSession(bool isHost, std::string* err) {
     state().local.role = isHost ? "host" : "guest";
     state().local.me   = isHost ? "A" : "B";
     state().local.peer = isHost ? "B" : "A";
+    // [R18-STEAMJOIN] user logs could not tell a Steam session from a LAN one: the LAN
+    // thread logged nothing at all.
+    ms2::Logf("session: start %s over %s (identity=%s%s)", isHost ? "host" : "join",
+              cfg.network == 1 ? "LAN UDP" : "Steam P2P", cfg.steamIdentity == 1 ? "spacewar" : "game",
+              cfg.network == 1 ? (" server=" + cfg.server + ":" + std::to_string(cfg.port)).c_str() : "");
     g_worker = std::thread([cfg, isHost]() {
         if (cfg.network == 0) RunSteamThread(cfg, isHost);
         else RunLanThread(cfg, isHost);
