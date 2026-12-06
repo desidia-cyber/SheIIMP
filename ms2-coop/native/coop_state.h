@@ -1867,6 +1867,13 @@ void SerializeDead(std::string* out);   // ,"dead":["...",...]
 double HealthNorm(ue::UObject* actor, bool* dead);
 bool SetHealthNorm(ue::UObject* actor, double norm);   // main.lua:1227
 bool StartDeath(ue::UObject* actor);                   // main.lua:1243
+// [R13-PUPLETHAL] hit hook, around an enemy hit on the puppet: Pre tops the
+// puppet up so it cannot die here, Post measures the hit, restores the friend's
+// baseline and sends it through "pd".  Pre returns false when it did nothing.
+bool PuppetPreHit(ue::UObject* pup);
+void PuppetPostHit();
+void LabPuppetDamage(const std::string& rest);   // `pdtest [hp] | pdtest hit <dmg>`
+void LabSelfHp(const std::string& rest);         // `selfhp <norm>`
 // [R10-BOSSDMG] lower `actor`'s health by `dmg` raw points (max-health relative);
 // returns the new normalized health, < 0 on failure.
 double DamageRaw(ue::UObject* actor, double dmg);
@@ -2231,6 +2238,8 @@ bool OwnsPuppetHealth(double hpNorm);
 // against this baseline instead of 1.0 so an already-injured peer is never
 // charged (1.0 - hp) for its own missing health.
 double PuppetBaselineHealth();
+// True once coop_body has written a real (> 0) peer health into the puppet.
+bool PuppetBaselineKnown();
 
 // True while the peer is dead (ds >= 1) and the death clip owns the puppet mesh;
 // coop_puppet's UpdateAnimation must not play locomotion over it.

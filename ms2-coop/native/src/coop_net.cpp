@@ -3296,9 +3296,9 @@ void RunCommands() {
         } else if (cmd == "travel") {
             CmdTravel(rest);
         } else if (cmd == "pdtest") {
-            ue::UObject* puppetActor = puppet::Actor();
-            const bool ok = Valid(puppetActor) && combat::SetHealthNorm(puppetActor, 0.9);
-            Log("pdtest: peer body health -> 0.9 (ok=%s)", ok ? "true" : "false");
+            combat::LabPuppetDamage(rest);
+        } else if (cmd == "selfhp") {
+            combat::LabSelfHp(rest);
         } else if (cmd == "aitest") {
             CmdAiTest();
         } else if (cmd == "hp") {

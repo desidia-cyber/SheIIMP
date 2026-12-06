@@ -2454,6 +2454,19 @@ void AiTargetPeer() {
     }
 }
 
+// [R13-PUPLETHAL] the puppet a lethal "pd" was already sent for (fallback path).
+ue::ObjRef g_pdLethalPup;
+
+// [R13-PUPLETHAL] enemy -> puppet hit in flight (hit hook): see PuppetPreHit.
+struct PupHit {
+    bool armed = false;
+    UObject* pup = nullptr;
+    double base = 1.0;     // coop_body's baseline (the friend's last known health)
+    double before = 1.0;   // the puppet's health right before the top-up
+    double armedAt = 0.0;  // net::Now(): a hit the engine threw out of never disarms
+};
+PupHit g_pupHit;
+
 // main.lua:3898-3906
 void PuppetDamage() {
     UObject* pup = puppet::Actor();
@@ -2481,7 +2494,26 @@ void PuppetDamage() {
     // would hit the friend back for its own health loss on every heartbeat.
     if (coop::body::OwnsPuppetHealth(hp)) return;
     // [R5-BODY] end
-    if (dead || hp <= kNoDamageHp) return;
+
+    // [R13-PUPLETHAL] A hit that takes the puppet to (near) zero is the hit that
+    // kills the friend: it used to be dropped (kNoDamageHp floor from main.lua),
+    // so a low-HP friend survived it.  Normally the hit hook catches enemy hits
+    // first (PuppetPreHit/PuppetPostHit: the puppet cannot die here at all); this
+    // is the fallback with HITHOOK_OFF or an unhooked build.  Only once coop_body
+    // wrote a real baseline, so a fresh puppet's uninitialised value is never a hit.
+    if (dead || hp <= kNoDamageHp) {
+        if (!coop::body::PuppetBaselineKnown()) return;
+        if (dead) {
+            UObject* latched = g_pdLethalPup.Get();
+            if (latched == pup) return;      // already charged this local death
+            g_pdLethalPup = ue::ObjRef(pup);
+            CombatState& c = state().combat;
+            c.pdSent += 1.0;                 // the receiver clamps at 0 and dies
+            net::Log("peer body killed here (no hit hook): lethal hit sent (base %.3f, total %.3f)",
+                     coop::body::PuppetBaselineHealth(), c.pdSent);
+            return;
+        }
+    }
 
     // Measure damage against the baseline coop_body wrote (not 1.0): if the
     // peer is already at 0.25 HP and an enemy scratches the puppet to 0.20,
@@ -2590,6 +2622,103 @@ void SampleCombat() {
 }
 
 }  // namespace
+
+// ===========================================================================
+// [R13-PUPLETHAL] enemy -> puppet hits, measured inside the hit hook
+// ===========================================================================
+// The puppet mirrors the friend's real health, so an enemy hit on a low-HP
+// friend used to KILL the puppet here: the game ran its own player-death flow on
+// a body we drive, and the kill never reached the friend (main.lua's 0.05 floor
+// dropped it).  Now the hit hook calls PuppetPreHit right before the engine
+// applies an enemy hit to the puppet: the puppet is topped up to full, so no
+// single hit below max health can kill it here.  PuppetPostHit measures what the
+// hit took, restores the friend's baseline and sends the damage through "pd".
+// The friend's own world decides whether it dies (ApplyPeerDamage -> StartDeath),
+// and the puppet then plays the death clip from the friend's "ds".
+bool PuppetPreHit(UObject* pup) {
+    // nested payload: the outer one measures (a stale arm -- the engine threw out
+    // of the hit before PuppetPostHit -- expires after a second)
+    if (g_pupHit.armed && net::Now() - g_pupHit.armedAt < 1.0) return false;
+    if (!pup || pup != puppet::Actor() || !Live(pup)) return false;
+    if (!state().peer.present || state().puppet.phase != Phase::Sync) return false;
+    if (coop::body::PuppetDead() || !coop::body::PuppetBaselineKnown()) return false;
+    double hp = 0.0;
+    bool dead = false;
+    if (!HealthNormOf(pup, &hp, &dead) || dead) return false;
+    if (!SetHealthNorm(pup, 1.0)) return false;
+    g_pupHit.armed = true;
+    g_pupHit.pup = pup;
+    g_pupHit.base = coop::body::PuppetBaselineHealth();
+    g_pupHit.before = hp;
+    g_pupHit.armedAt = net::Now();
+    return true;
+}
+
+void PuppetPostHit() {
+    if (!g_pupHit.armed) return;
+    const PupHit h = g_pupHit;
+    g_pupHit = PupHit{};
+    if (!Live(h.pup)) return;
+
+    bool dead = false;
+    double after = HealthNorm(h.pup, &dead);
+    // put the friend's health back first: PuppetDamage must see "our write"
+    SetHealthNorm(h.pup, h.base);
+    if (after < 0.0) return;                     // unreadable: nothing measured
+    // anything already pending against the baseline (a tick PuppetDamage had
+    // not charged yet) goes out with this hit, since the restore erases it
+    const double pending = (h.base - h.before > 0.015) ? (h.base - h.before) : 0.0;
+    const double hit = std::max(0.0, 1.0 - after);
+    const double delta = hit + pending;
+    if (dead) net::Log("peer body: a %.3f hit killed the puppet even at full health", hit);
+
+    if (coop::dialog::PeerLocked()) {           // [R7-DIALOG] same rule as PuppetDamage
+        coop::dialog::NoteSkip(1);
+        return;
+    }
+    if (!(delta > 0.015)) return;
+    CombatState& c = state().combat;
+    c.pdSent += delta;
+    static int logs = 0;
+    const bool lethal = delta >= h.base - 0.0005;
+    if (lethal || logs < 20) {
+        ++logs;
+        net::Log("peer body took %.3f damage%s (hit hook: base %.3f, hit %.3f, pending %.3f, total %.3f)",
+                 delta, lethal ? " -- LETHAL for the friend" : "", h.base, hit, pending, c.pdSent);
+    }
+}
+
+// lab: `pdtest [hp]` writes the puppet's health (0.9 default) for the
+// PuppetDamage lane; `pdtest hit <dmg>` runs the hit-hook lane with a simulated
+// hit of <dmg> normalized health.
+void LabPuppetDamage(const std::string& rest) {
+    UObject* pup = puppet::Actor();
+    if (!Live(pup)) { net::Log("pdtest: no puppet"); return; }
+    if (rest.rfind("hit", 0) == 0) {
+        const double dmg = std::atof(rest.c_str() + 3);
+        const double base = coop::body::PuppetBaselineHealth();
+        const bool armed = PuppetPreHit(pup);
+        if (armed) SetHealthNorm(pup, std::max(0.0, 1.0 - dmg));
+        PuppetPostHit();
+        bool dead = false;
+        const double now = HealthNorm(pup, &dead);
+        net::Log("pdtest hit %.3f: armed=%d base=%.3f puppet now %.3f dead=%d pdSent=%.3f",
+                 dmg, armed ? 1 : 0, base, now, dead ? 1 : 0, state().combat.pdSent);
+        return;
+    }
+    const double hp = rest.empty() ? 0.9 : std::atof(rest.c_str());
+    const bool ok = SetHealthNorm(pup, hp);
+    net::Log("pdtest: peer body health -> %.3f (ok=%s, base %.3f)", hp, ok ? "true" : "false",
+             coop::body::PuppetBaselineHealth());
+}
+
+// lab: `selfhp <norm>` sets our own pawn's health (low-HP drills).
+void LabSelfHp(const std::string& rest) {
+    UObject* pawn = net::Pawn();
+    const double hp = std::atof(rest.c_str());
+    const bool ok = Live(pawn) && hp > 0.0 && SetHealthNorm(pawn, hp);
+    net::Log("selfhp: %.3f ok=%d", hp, ok ? 1 : 0);
+}
 
 // ===========================================================================
 // public API: ticks, wire

@@ -633,8 +633,14 @@ HMODULE ResolveSteamModule(bool* usedRne, std::string* err) {
                     }
                 } while (FindNextFileW(fh, &fd));
                 FindClose(fh);
-                // Sort descending so newest Steamv* (e.g. Steamv165) is tried first.
-                std::sort(vers.begin(), vers.end(), std::greater<std::wstring>());
+                // Newest Steamv* first, by version NUMBER (text order would put
+                // Steamv99 before Steamv165).
+                auto verOf = [&root](const std::wstring& dir) {
+                    const size_t at = root.size() + 7;   // past "\Steamv"
+                    return at < dir.size() ? std::wcstol(dir.c_str() + at, nullptr, 10) : 0L;
+                };
+                std::sort(vers.begin(), vers.end(),
+                          [&verOf](const std::wstring& a, const std::wstring& b) { return verOf(a) > verOf(b); });
                 for (const std::wstring& v : vers) steamDirs.push_back(v);
             }
         }
