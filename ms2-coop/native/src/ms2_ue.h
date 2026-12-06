@@ -383,6 +383,8 @@ struct Params {
 
     void*     data() { return buf_; }
     int32_t   size() const { return size_; }
+    // Byte offset of a parameter in the block (-1 when the function has none).
+    int32_t   Offset(const char* name) const { return offset_of(name); }
     UFunction* function() const { return fn_; }
 
 private:

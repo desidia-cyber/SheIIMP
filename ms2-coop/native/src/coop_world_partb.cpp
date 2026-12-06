@@ -946,7 +946,16 @@ struct EabEvent {
     double at = 0.0;
 };
 std::vector<EabState> g_eabStates;
-std::unordered_map<std::string, int> g_peerEabApplied; // "tail|kind" -> val
+// "tail|kind" -> what we applied and to WHICH actor.  The actor is remembered so
+// the clear (and the undo on disconnect) restores the exact enemy we froze, even
+// when FindEnemyByTail's nearest-of-class fallback would now pick another one.
+struct PeerEabApplied {
+    int val = 0;
+    ue::ObjRef obj;
+};
+std::unordered_map<std::string, PeerEabApplied> g_peerEabApplied;
+double g_lastPeerLineAt = 0.0;   // Mono() of the last OnPeerLine (disconnect watchdog)
+double g_labMuteUntil = 0.0;     // lab: `partbtest peer_mute N` drops peer lines here (disconnect drill)
 std::deque<EabEvent> g_eabEvQ;
 int  g_eabEvSeq = 0;
 int  g_lastRxEabEvSeq = 0;
@@ -1091,6 +1100,57 @@ void SetEnemyPostureBreak(UObject* actor, bool broken) {
 }
 
 // Hook: BP_ShopHandlerBase_C::UpdateSaveData(SaveObject, TradeItem, TradeQuantity)
+// BP_ShopHandlerBase_C::UpdateSaveData(SaveObject, TSoftClassPtr TradeItem,
+// int32 TradeQuantity).  Offsets come from reflection, not constants.  Inside
+// TradeItem (FSoftObjectPtr) the FWeakObjectPtr comes FIRST (8 bytes), then the
+// FSoftObjectPath whose FTopLevelAssetPath is {FName PackageName, FName AssetName}.
+// The old hard-coded 0x08 read the weak pointer as the two FNames, so a REAL
+// purchase never synced (the lab wrote at the same wrong offset and agreed).
+struct ShopParmLayout {
+    int32_t pkg = -1;    // FName PackageName
+    int32_t asset = -1;  // FName AssetName
+    int32_t qty = -1;    // int32 TradeQuantity
+    bool ok() const { return pkg >= 0 && asset >= 0 && qty >= 0; }
+};
+constexpr int32_t kSoftPtrWeakBytes = 8;   // sizeof(FWeakObjectPtr)
+
+ShopParmLayout ShopLayout(UFunction* fn) {
+    static UFunction* s_fn = nullptr;
+    static ShopParmLayout s_lay;
+    if (!fn) return ShopParmLayout{};
+    if (fn == s_fn) return s_lay;
+    ShopParmLayout lay;
+    ue::Params probe(fn);
+    const int32_t ti = probe.Offset("TradeItem");
+    const int32_t tq = probe.Offset("TradeQuantity");
+    if (ti >= 0 && tq >= 0 && tq >= ti + kSoftPtrWeakBytes + 2 * (int32_t)sizeof(ue::FName) &&
+        tq + 4 <= probe.size()) {
+        lay.pkg = ti + kSoftPtrWeakBytes;
+        lay.asset = lay.pkg + (int32_t)sizeof(ue::FName);
+        lay.qty = tq;
+    }
+    s_fn = fn;
+    s_lay = lay;
+    net::Log("[R16-SHOPSYNC] UpdateSaveData layout: TradeItem=%d TradeQuantity=%d -> pkg@%d asset@%d qty@%d%s",
+             ti, tq, lay.pkg, lay.asset, lay.qty, lay.ok() ? "" : " (UNUSABLE: shop sync off)");
+    return lay;
+}
+
+// Fill UpdateSaveData's TradeItem (by path) and TradeQuantity in a Params block.
+bool FillShopTrade(ue::Params& p, const std::string& itemPath, int32_t qty) {
+    const ShopParmLayout lay = ShopLayout(p.function());
+    if (!lay.ok()) return false;
+    const size_t dot = itemPath.find('.');
+    if (dot == std::string::npos) return false;
+    const ue::FName pkgName = ue::MakeName(itemPath.substr(0, dot).c_str());
+    const ue::FName astName = ue::MakeName(itemPath.substr(dot + 1).c_str());
+    uint8_t* base = static_cast<uint8_t*>(p.data());
+    ue::WriteMem(base + lay.pkg, &pkgName, sizeof(pkgName));
+    ue::WriteMem(base + lay.asset, &astName, sizeof(astName));
+    ue::WriteMem(base + lay.qty, &qty, 4);
+    return true;
+}
+
 bool OnShopUpdateSaveDataPre(UObject* self, UFunction* fn, void* parms) {
     if (g_inShopApply || !Live(self) || !fn || !parms) return false;
     static int s_shopOff = -1;
@@ -1098,17 +1158,15 @@ bool OnShopUpdateSaveDataPre(UObject* self, UFunction* fn, void* parms) {
     if (s_shopOff) return false;
     if (ue::GetClassName(self).find("ShopHandler") == std::string::npos) return false;
 
+    const ShopParmLayout lay = ShopLayout(fn);
+    if (!lay.ok()) return false;
     int32_t qty = 0;
-    const int32_t qOff = 0x30;
-    ue::ReadMem(reinterpret_cast<uint8_t*>(parms) + qOff, &qty, 4);
+    ue::ReadMem(reinterpret_cast<uint8_t*>(parms) + lay.qty, &qty, 4);
     if (qty == 0) return false;
 
-    // TradeItem is TSoftClassPtr<UClass> at +0x08; extract AssetPath via SoftObjectPath FNames
-    // In UE 5.6 FSoftObjectPath starts with FTopLevelAssetPath { FName PackageName; FName AssetName; }
-    const int32_t tiOff = 0x08;
     ue::FName pkgName{}, assetName{};
-    ue::ReadMem(reinterpret_cast<uint8_t*>(parms) + tiOff, &pkgName, sizeof(pkgName));
-    ue::ReadMem(reinterpret_cast<uint8_t*>(parms) + tiOff + sizeof(ue::FName), &assetName, sizeof(assetName));
+    ue::ReadMem(reinterpret_cast<uint8_t*>(parms) + lay.pkg, &pkgName, sizeof(pkgName));
+    ue::ReadMem(reinterpret_cast<uint8_t*>(parms) + lay.asset, &assetName, sizeof(assetName));
     const std::string pkg = ue::ToString(pkgName);
     const std::string ast = ue::ToString(assetName);
     if (pkg.empty() || pkg == "None" || ast.empty() || ast == "None") return false;
@@ -1128,42 +1186,46 @@ bool OnShopUpdateSaveDataPre(UObject* self, UFunction* fn, void* parms) {
     return false;
 }
 
-void ApplyPeerShopEvent(int seq, const std::string& shopTail, const std::string& itemPath, int qty) {
-    if (seq <= g_lastRxShopSeq) return;
-    g_lastRxShopSeq = seq;
-    static int s_shopOff = -1;
-    if (s_shopOff < 0) s_shopOff = net::FileExists("SHOPSYNC_OFF.txt") ? 1 : 0;
-    if (s_shopOff || shopTail.empty() || itemPath.empty() || qty == 0) return;
+// A peer purchase received while this side cannot apply it yet (its shop handler
+// is not streamed in, or the save object is not ready).  Kept until it applies --
+// the peer only repeats an event for kTxRepeatSecs, so dropping it lost the stock
+// change for good.  Survives Reset(): the shop may live in another area.
+struct PendingShop {
+    int seq = 0;
+    std::string shopTail;
+    std::string itemPath;
+    int qty = 0;
+};
+std::deque<PendingShop> g_shopPending;
+double g_shopPendingTryAt = 0.0;
+constexpr size_t kShopPendingMax = 32;
+
+enum class ShopApply { Applied, NotReady, Failed };
+
+ShopApply TryApplyShopEvent(const PendingShop& ev) {
+    const std::string& shopTail = ev.shopTail;
+    const std::string& itemPath = ev.itemPath;
+    const int qty = ev.qty;
 
     UObject* shop = nullptr;
     for (UObject* s : ue::FindAllOf("BP_ShopHandlerBase_C")) {
         if (Live(s) && net::Tail(s) == shopTail) { shop = s; break; }
     }
-    if (!Live(shop)) return;
+    if (!Live(shop)) return ShopApply::NotReady;
 
     UObject* saveObj = nullptr;
     if (UFunction* fnGet = ue::FindFunction(shop, "GetShopSaveData")) {
         ue::Params p(fnGet);
         if (ue::Call(shop, fnGet, p.data())) saveObj = p.Get<UObject*>("ReturnValue");
     }
-    if (!Live(saveObj)) return;
+    if (!Live(saveObj)) return ShopApply::NotReady;
 
     UFunction* fnUpd = ue::FindFunction(shop, "UpdateSaveData");
-    if (!fnUpd) return;
-
-    const size_t dot = itemPath.find('.');
-    if (dot == std::string::npos) return;
-    const ue::FName pkgName = ue::MakeName(itemPath.substr(0, dot).c_str());
-    const ue::FName astName = ue::MakeName(itemPath.substr(dot + 1).c_str());
+    if (!fnUpd) return ShopApply::Failed;
 
     ue::Params p(fnUpd);
     p.Set<UObject*>("SaveObject", saveObj);
-    const int32_t tiOff = 0x08;
-    ue::WriteMem(static_cast<uint8_t*>(p.data()) + tiOff, &pkgName, sizeof(pkgName));
-    ue::WriteMem(static_cast<uint8_t*>(p.data()) + tiOff + sizeof(ue::FName), &astName, sizeof(astName));
-    const int32_t qOff = 0x30;
-    int32_t q32 = qty;
-    ue::WriteMem(static_cast<uint8_t*>(p.data()) + qOff, &q32, 4);
+    if (!FillShopTrade(p, itemPath, qty)) return ShopApply::Failed;
 
     g_inShopApply = true;
     const bool ok = ue::Call(shop, fnUpd, p.data());
@@ -1174,8 +1236,48 @@ void ApplyPeerShopEvent(int seq, const std::string& shopTail, const std::string&
     g_inShopApply = false;
     if (ok) {
         ++g_shopRx;
-        net::Log("[R16-SHOPSYNC] synced purchase shop=%s item=%s qty=%d",
-                 shopTail.c_str(), itemPath.c_str(), qty);
+        net::Log("[R16-SHOPSYNC] synced purchase shop=%s item=%s qty=%d (seq %d)",
+                 shopTail.c_str(), itemPath.c_str(), qty, ev.seq);
+        return ShopApply::Applied;
+    }
+    return ShopApply::Failed;
+}
+
+void FlushPendingShop() {
+    for (auto it = g_shopPending.begin(); it != g_shopPending.end(); ) {
+        const ShopApply r = TryApplyShopEvent(*it);
+        if (r == ShopApply::NotReady) { ++it; continue; }
+        if (r == ShopApply::Failed) {
+            net::Log("[R16-SHOPSYNC] dropped peer purchase seq %d shop=%s item=%s (apply failed)",
+                     it->seq, it->shopTail.c_str(), it->itemPath.c_str());
+        }
+        it = g_shopPending.erase(it);
+    }
+}
+
+void ApplyPeerShopEvent(int seq, const std::string& shopTail, const std::string& itemPath, int qty) {
+    // The peer's g_shopSeq only restarts with its process (PeerRestarted resets
+    // this), so a seq at or below the last one is always a resend.
+    if (seq <= g_lastRxShopSeq) return;
+    g_lastRxShopSeq = seq;
+    static int s_shopOff = -1;
+    if (s_shopOff < 0) s_shopOff = net::FileExists("SHOPSYNC_OFF.txt") ? 1 : 0;
+    if (s_shopOff || shopTail.empty() || itemPath.empty() || qty == 0) return;
+
+    PendingShop ev;
+    ev.seq = seq;
+    ev.shopTail = shopTail;
+    ev.itemPath = itemPath;
+    ev.qty = qty;
+    const ShopApply r = TryApplyShopEvent(ev);
+    if (r == ShopApply::NotReady) {
+        if (g_shopPending.size() >= kShopPendingMax) g_shopPending.pop_front();
+        g_shopPending.push_back(ev);
+        net::Log("[R16-SHOPSYNC] peer purchase seq %d shop=%s queued (shop not loaded here yet, %d pending)",
+                 seq, shopTail.c_str(), (int)g_shopPending.size());
+    } else if (r == ShopApply::Failed) {
+        net::Log("[R16-SHOPSYNC] peer purchase seq %d shop=%s item=%s could not be applied",
+                 seq, shopTail.c_str(), itemPath.c_str());
     }
 }
 
@@ -1264,6 +1366,22 @@ void ApplyPeerMethersBreath(int peerMb) {
     UObject* im = FindItemManager();
     UObject* ftCls = net::Find("/Game/Sparta/Items/Pickups/ID_FastTravel.ID_FastTravel_C", true);
     if (!Live(im) || !Live(ftCls)) return;
+
+    // Reset() re-arms g_mbUnlocked on every level load, and the local detector can
+    // miss the item while its class is still unloaded.  Ask the inventory itself
+    // before granting, so an owned key item is never stacked again.  If the
+    // inventory cannot be asked, do nothing now and retry on the next peer line.
+    {
+        UFunction* fnStacks = ue::FindFunction(im, "GetItemStacksByClass");
+        if (!fnStacks) return;
+        ue::Params sp(fnStacks);
+        sp.Set<UObject*>("ItemDef", ftCls);
+        if (!ue::Call(im, fnStacks, sp.data())) return;
+        if (sp.Get<int32_t>("ReturnValue") > 0) {
+            g_mbUnlocked = 1;
+            return;
+        }
+    }
 
     bool added = false;
     if (UFunction* fn = ue::FindFunction(im, "AddItemByClass")) {
@@ -1403,6 +1521,32 @@ void SampleEnemyAbilitiesAndPosture() {
     }
 }
 
+// Undo one applied peer state on the actor it was applied to.
+void UndoPeerEab(const std::string& key, const PeerEabApplied& e, const char* why) {
+    UObject* a = e.obj.Get();
+    if (!Live(a)) return;
+    const size_t bar = key.find('|');
+    const std::string tail = (bar != std::string::npos) ? key.substr(0, bar) : key;
+    const int kind = (bar != std::string::npos) ? std::atoi(key.c_str() + bar + 1) : 0;
+    g_inEabApply = true;
+    if (kind == 1 || kind == 2 || kind == 3) {
+        SetEnemyTimeDilation(a, 1.0f);
+        net::Log("[R16-ENEMYABL] cleared kind=%d on %s (td=1.0, %s)", kind, tail.c_str(), why);
+    } else if (kind == 4) {
+        SetEnemyPostureBreak(a, false);
+        net::Log("[R16-POSTURE] cleared PostureBreak on %s (%s)", tail.c_str(), why);
+    }
+    g_inEabApply = false;
+}
+
+// Restore every enemy we froze / posture-broke for the peer.  Called when the
+// peer restarts, goes silent (disconnect), or the world resets: without it an
+// enemy kept CustomTimeDilation 0.001 forever once the bookkeeping was dropped.
+void UndoAllPeerEab(const char* why) {
+    for (const auto& kv : g_peerEabApplied) UndoPeerEab(kv.first, kv.second, why);
+    g_peerEabApplied.clear();
+}
+
 void ApplyPeerEabStates(const std::vector<EabState>& peerList) {
     static int s_eabOff = -1;
     if (s_eabOff < 0) s_eabOff = net::FileExists("ENEMYABL_OFF.txt") ? 1 : 0;
@@ -1417,10 +1561,25 @@ void ApplyPeerEabStates(const std::vector<EabState>& peerList) {
         const std::string key = s.tail + "|" + std::to_string(s.kind);
         nowKeys.insert(key);
         auto it = g_peerEabApplied.find(key);
-        if (it != g_peerEabApplied.end() && it->second == s.val) continue;
+        if (it != g_peerEabApplied.end() && it->second.val == s.val) continue;
 
-        UObject* a = FindEnemyByTail(s.tail);
-        if (!Live(a)) continue;
+        // Keep the actor this key is already bound to; resolve only when unbound.
+        UObject* a = (it != g_peerEabApplied.end()) ? it->second.obj.Get() : nullptr;
+        if (!Live(a)) {
+            a = FindEnemyByTail(s.tail);
+            if (!Live(a)) continue;
+            // The nearest-of-class fallback must not grab an enemy another peer
+            // tail already owns for the same kind (two frozen peers -> one enemy).
+            bool taken = false;
+            const std::string suffix = "|" + std::to_string(s.kind);
+            for (const auto& kv : g_peerEabApplied) {
+                if (kv.first == key) continue;
+                if (kv.first.size() < suffix.size() ||
+                    kv.first.compare(kv.first.size() - suffix.size(), suffix.size(), suffix) != 0) continue;
+                if (kv.second.obj.Get() == a) { taken = true; break; }
+            }
+            if (taken) continue;
+        }
         g_inEabApply = true;
         if (s.kind == 1) {
             SetEnemyTimeDilation(a, 0.001f);
@@ -1443,26 +1602,16 @@ void ApplyPeerEabStates(const std::vector<EabState>& peerList) {
             net::Log("[R16-POSTURE] synced PostureBreak + RiposteIndicator on %s", s.tail.c_str());
         }
         g_inEabApply = false;
-        g_peerEabApplied[key] = s.val;
+        PeerEabApplied& slot = g_peerEabApplied[key];
+        slot.val = s.val;
+        slot.obj = a;
     }
 
-    // Clear any previously applied states that are no longer in peerList
+    // Clear any previously applied states that are no longer in peerList, on the
+    // exact actor they were applied to.
     for (auto it = g_peerEabApplied.begin(); it != g_peerEabApplied.end(); ) {
         if (nowKeys.count(it->first)) { ++it; continue; }
-        const size_t bar = it->first.find('|');
-        const std::string tail = (bar != std::string::npos) ? it->first.substr(0, bar) : "";
-        const int kind = (bar != std::string::npos) ? std::atoi(it->first.c_str() + bar + 1) : 0;
-        if (UObject* a = FindEnemyByTail(tail)) {
-            g_inEabApply = true;
-            if (kind == 1 || kind == 2 || kind == 3) {
-                SetEnemyTimeDilation(a, 1.0f);
-                net::Log("[R16-ENEMYABL] cleared kind=%d on %s (td=1.0)", kind, tail.c_str());
-            } else if (kind == 4) {
-                SetEnemyPostureBreak(a, false);
-                net::Log("[R16-POSTURE] cleared PostureBreak on %s", tail.c_str());
-            }
-            g_inEabApply = false;
-        }
+        UndoPeerEab(it->first, it->second, "peer ended");
         it = g_peerEabApplied.erase(it);
     }
 }
@@ -1505,6 +1654,17 @@ void Tick2() {
     SampleLocalAbilities();
     SampleMethersBreathAndUnfound();
     SampleEnemyAbilitiesAndPosture();
+
+    const double now = Mono();
+    // Peer went silent (disconnect / crash / left): restore the enemies we froze
+    // for it.  The clear path only runs from OnPeerLine, which stops with the link.
+    if (!g_peerEabApplied.empty() && g_lastPeerLineAt > 0.0 && now - g_lastPeerLineAt > 3.0) {
+        UndoAllPeerEab("peer silent");
+    }
+    if (!g_shopPending.empty() && now >= g_shopPendingTryAt) {
+        g_shopPendingTryAt = now + 1.0;
+        FlushPendingShop();
+    }
 }
 
 void PeerRestarted() {
@@ -1515,7 +1675,7 @@ void PeerRestarted() {
     g_lastPeerNgpSeq = 0;
     g_lastRxShopSeq = 0;
     g_lastRxEabEvSeq = 0;
-    g_peerEabApplied.clear();
+    UndoAllPeerEab("peer restarted");
 }
 
 void Reset() {
@@ -1540,12 +1700,13 @@ void Reset() {
     g_ufpOpen = 0;
     g_ufpApplied = 0;
     g_shopQ.clear();
-    g_lastRxShopSeq = 0;
+    // g_lastRxShopSeq / g_lastRxEabEvSeq are NOT reset here: the peer's seq
+    // counters survive ITS world changes, so zeroing ours on a level load made a
+    // still-repeating event (3 s) apply a second time.  PeerRestarted resets them.
     g_eabStates.clear();
     g_eabLabOverride.clear();
-    g_peerEabApplied.clear();
+    UndoAllPeerEab("world reset");
     g_eabEvQ.clear();
-    g_lastRxEabEvSeq = 0;
 }
 
 void Serialize(std::string* out) {
@@ -1621,6 +1782,12 @@ void Serialize(std::string* out) {
 
 void OnPeerLine(const std::string& line) {
     if (!state().toggles.partB) return;
+    if (g_labMuteUntil > 0.0) {
+        if (Mono() < g_labMuteUntil) return;
+        g_labMuteUntil = 0.0;
+        net::Log("partbtest peer_mute: peer lines resumed");
+    }
+    g_lastPeerLineAt = Mono();
     std::string sec;
     double ngpVal = 0.0;
     if (net::KvNum(line, "ngp", &ngpVal)) {
@@ -2371,12 +2538,20 @@ bool OnCommand(const std::string& cmd, const std::string& rest) {
     }
 
     if (sub == "shop" || sub == "shop_buy") {
-        int nShops = 0, nStolen = 0;
-        UObject* firstShop = nullptr;
+        int nShops = 0, nStolen = 0, nWithSave = 0;
+        UObject* firstShop = nullptr;   // first handler that HAS save data (others cannot take UpdateSaveData)
         for (UObject* s : ue::FindAllOf("BP_ShopHandlerBase_C")) {
             if (!Live(s)) continue;
             ++nShops;
-            if (!firstShop) firstShop = s;
+            UObject* sd = nullptr;
+            if (UFunction* fnGet = ue::FindFunction(s, "GetShopSaveData")) {
+                ue::Params p(fnGet);
+                if (ue::Call(s, fnGet, p.data())) sd = p.Get<UObject*>("ReturnValue");
+            }
+            if (Live(sd)) {
+                ++nWithSave;
+                if (!firstShop) firstShop = s;
+            }
         }
         for (UObject* sd : ue::FindAllOf("BPSO_ShopData_C")) {
             if (Live(sd) && ue::GetBool(sd, "StolenItems")) ++nStolen;
@@ -2387,26 +2562,21 @@ bool OnCommand(const std::string& cmd, const std::string& rest) {
                 ue::Params p(fnGet);
                 if (ue::Call(firstShop, fnGet, p.data())) sd = p.Get<UObject*>("ReturnValue");
             }
-            if (Live(sd)) {
+            UFunction* fnUpd = ue::FindFunction(firstShop, "UpdateSaveData");
+            int fill = -1, call = -1;
+            if (Live(sd) && fnUpd) {
                 // Trigger a real UpdateSaveData call so the hook fires & syncs to peer
-                if (UFunction* fnUpd = ue::FindFunction(firstShop, "UpdateSaveData")) {
-                    ue::Params p(fnUpd);
-                    p.Set<UObject*>("SaveObject", sd);
-                    const ue::FName pkg = ue::MakeName("/Game/Sparta/Items/Pickups/ID_FastTravel");
-                    const ue::FName ast = ue::MakeName("ID_FastTravel_C");
-                    const int32_t tiOff = 0x08;
-                    ue::WriteMem(static_cast<uint8_t*>(p.data()) + tiOff, &pkg, sizeof(pkg));
-                    ue::WriteMem(static_cast<uint8_t*>(p.data()) + tiOff + sizeof(ue::FName), &ast, sizeof(ast));
-                    const int32_t qOff = 0x30;
-                    int32_t q32 = 1;
-                    ue::WriteMem(static_cast<uint8_t*>(p.data()) + qOff, &q32, 4);
-                    ue::Call(firstShop, fnUpd, p.data());
-                }
+                ue::Params p(fnUpd);
+                p.Set<UObject*>("SaveObject", sd);
+                fill = FillShopTrade(p, "/Game/Sparta/Items/Pickups/ID_FastTravel.ID_FastTravel_C", 1) ? 1 : 0;
+                if (fill) call = ue::Call(firstShop, fnUpd, p.data()) ? 1 : 0;
                 ue::Set<bool>(sd, "StolenItems", true);
-                net::Log("partbtest shop_buy: triggered UpdateSaveData + StolenItems=1 on %s", net::Tail(firstShop).c_str());
             }
+            net::Log("partbtest shop_buy: shop=%s sd=%d fn=%d fill=%d call=%d tx=%d",
+                     net::Tail(firstShop).c_str(), Live(sd) ? 1 : 0, fnUpd ? 1 : 0, fill, call, g_shopTx);
         } else {
-            net::Log("partbtest shop: handlers=%d stolen=%d tx=%d rx=%d", nShops, nStolen, g_shopTx, g_shopRx);
+            net::Log("partbtest shop: handlers=%d withSave=%d first=%s stolen=%d tx=%d rx=%d", nShops, nWithSave,
+                     Live(firstShop) ? net::Tail(firstShop).c_str() : "-", nStolen, g_shopTx, g_shopRx);
         }
         return true;
     }
@@ -2476,6 +2646,99 @@ bool OnCommand(const std::string& cmd, const std::string& rest) {
             net::Log("partbtest eab: no nearby enemy (synced=%d ev=%d/%d pst=%d)",
                      g_eabStateSynced, g_eabEvTx, g_eabEvRx, g_postureSynced);
         }
+        return true;
+    }
+
+    // Disconnect drill: ignore the peer's lines for N seconds, exactly as if the
+    // link dropped (the eab watchdog must restore frozen enemies within ~3 s).
+    if (sub.rfind("peer_mute", 0) == 0) {
+        double secs = 6.0;
+        if (sub.size() > 9) secs = std::atof(sub.c_str() + 9);
+        if (!(secs > 0.0)) secs = 6.0;
+        g_labMuteUntil = Mono() + secs;
+        net::Log("partbtest peer_mute: dropping peer lines for %.1f s (applied eab=%d)",
+                 secs, (int)g_peerEabApplied.size());
+        return true;
+    }
+    // Mether's Breath re-grant drill: forget the local flags (what Reset() does on
+    // a level load) and run the peer grant path; stacks must not grow when owned.
+    if (sub == "mb_apply") {
+        auto stacksNow = []() -> int {
+            UObject* im = FindItemManager();
+            UObject* ftCls = net::Find("/Game/Sparta/Items/Pickups/ID_FastTravel.ID_FastTravel_C", true);
+            if (!Live(im) || !Live(ftCls)) return -1;
+            UFunction* fn = ue::FindFunction(im, "GetItemStacksByClass");
+            if (!fn) return -1;
+            ue::Params p(fn);
+            p.Set<UObject*>("ItemDef", ftCls);
+            return ue::Call(im, fn, p.data()) ? p.Get<int32_t>("ReturnValue") : -1;
+        };
+        const int before = stacksNow();
+        g_mbUnlocked = 0;
+        g_mbGranted = 0;
+        ApplyPeerMethersBreath(1);
+        const int after = stacksNow();
+        net::Log("partbtest mb_apply: stacks %d -> %d (unlocked=%d granted=%d) %s",
+                 before, after, g_mbUnlocked, g_mbGranted,
+                 (before > 0 && after == before) ? "PASS no re-grant" :
+                 (before == 0 && after == 1) ? "PASS granted once" : "CHECK");
+        return true;
+    }
+    // World-reset drill for the portal sampler: run beacon_scale::Reset() as a
+    // world change does; a following far `tp` must NOT be sent as a portal.
+    if (sub.rfind("portal_reset", 0) == 0) {
+        beacon_scale::Reset();
+        double x = 0, y = 0, z = 0;
+        const bool tp = std::sscanf(sub.c_str() + 12, "%lf %lf %lf", &x, &y, &z) == 3;
+        UObject* pawn = net::Pawn();
+        if (tp && Live(pawn)) puppet::StartTp(pawn, x, y, z);
+        net::Log("partbtest portal_reset: beacon_scale::Reset() done (jump baseline cleared)%s",
+                 tp ? ", teleporting in the same tick" : "");
+        return true;
+    }
+    // Pending-queue drill.  `shop_inject missing`: a peer purchase for a shop
+    // this side does not have must be QUEUED (the old code consumed the seq and
+    // dropped it).  `shop_inject`: a purchase that was queued for a shop that
+    // is now loaded must be applied by the 1 Hz flush in Tick2.
+    if (sub == "shop_inject" || sub == "shop_inject missing") {
+        const bool missing = (sub == "shop_inject missing");
+        std::string tail = "BP_ShopHandler_Lab_C_missing";
+        if (!missing) {
+            tail.clear();
+            for (UObject* s : ue::FindAllOf("BP_ShopHandlerBase_C")) {
+                if (!Live(s)) continue;
+                UObject* sd = nullptr;
+                if (UFunction* fnGet = ue::FindFunction(s, "GetShopSaveData")) {
+                    ue::Params p(fnGet);
+                    if (ue::Call(s, fnGet, p.data())) sd = p.Get<UObject*>("ReturnValue");
+                }
+                if (Live(sd)) { tail = net::Tail(s); break; }
+            }
+            if (tail.empty()) {
+                net::Log("partbtest shop_inject: no shop handler with save data here");
+                return true;
+            }
+        }
+        const std::string item = "/Game/Sparta/Items/Pickups/ID_FastTravel.ID_FastTravel_C";
+        if (missing) {
+            ApplyPeerShopEvent(g_lastRxShopSeq + 1, tail, item, 1);   // real receive path
+        } else {
+            PendingShop ev;                                            // as if queued earlier
+            ev.seq = g_lastRxShopSeq + 1;
+            g_lastRxShopSeq = ev.seq;
+            ev.shopTail = tail;
+            ev.itemPath = item;
+            ev.qty = 1;
+            g_shopPending.push_back(ev);
+            g_shopPendingTryAt = 0.0;
+        }
+        net::Log("partbtest shop_inject%s: seq %d shop=%s -> %d pending", missing ? " missing" : "",
+                 g_lastRxShopSeq, tail.c_str(), (int)g_shopPending.size());
+        return true;
+    }
+    if (sub == "shop_pending") {
+        net::Log("partbtest shop_pending: %d pending, rx=%d tx=%d lastRxSeq=%d",
+                 (int)g_shopPending.size(), g_shopRx, g_shopTx, g_lastRxShopSeq);
         return true;
     }
 

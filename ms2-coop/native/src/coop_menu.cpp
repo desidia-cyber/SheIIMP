@@ -147,6 +147,7 @@ std::atomic<uint32_t> g_lastSwallowedVk{0};
 bool g_swallowedDown[256] = {};
 HWND g_filterHwnd = nullptr;
 WNDPROC g_origWndProc = nullptr;
+HWND g_filterFailHwnd = nullptr;   // window whose subclass failed (do not retry / re-log every tick)
 DWORD g_lastMenuCloseTick = 0;
 DWORD g_postCloseDiagTick = 0;
 bool g_inputMethodHooked = false;
@@ -221,6 +222,19 @@ LRESULT CALLBACK MenuKeyFilterProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_DEADCHAR:
             if (g_filterKeys.load(std::memory_order_relaxed)) return 0;
             break;
+        case WM_KILLFOCUS:
+        case WM_ACTIVATEAPP:
+        case WM_ACTIVATE:
+            // Losing focus means the matching WM_KEYUP for a key we swallowed goes
+            // to another window.  Forget them all, or the NEXT release of that key
+            // (menu closed, key-down passed to UE) would be swallowed and UE would
+            // see the key held until it is pressed again.
+            if (msg == WM_KILLFOCUS ||
+                (msg == WM_ACTIVATEAPP && wp == FALSE) ||
+                (msg == WM_ACTIVATE && LOWORD(wp) == WA_INACTIVE)) {
+                std::memset(g_swallowedDown, 0, sizeof(g_swallowedDown));
+            }
+            break;
         default:
             break;
     }
@@ -233,13 +247,20 @@ void EnsureKeyFilter() {
     const User32Fns& u = U32();
     if (!u.ok) return;
     HWND hwnd = u.getForeground();
-    if (!hwnd || hwnd == g_filterHwnd) return;
+    if (!hwnd || hwnd == g_filterHwnd || hwnd == g_filterFailHwnd) return;
     wchar_t cls[64] = {};
     u.getClassName(hwnd, cls, 64);
     if (std::wcscmp(cls, L"UnrealWindow") != 0) return;
     WNDPROC prev = reinterpret_cast<WNDPROC>(
         u.setLongPtr(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&MenuKeyFilterProc)));
+    if (prev == &MenuKeyFilterProc && g_origWndProc) {
+        // Already ours (UnrealWindows share one class WndProc): just track it.
+        g_filterHwnd = hwnd;
+        return;
+    }
     if (!prev || prev == &MenuKeyFilterProc) {
+        // Remember the window so the 30 Hz tick does not retry and re-log forever.
+        g_filterFailHwnd = hwnd;
         net::Log("menu: key filter install FAILED (err %lu, prev=%p) -- F9 keys still reach the game",
                  GetLastError(), (void*)prev);
         return;

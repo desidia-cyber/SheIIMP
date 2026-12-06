@@ -802,6 +802,7 @@ struct PeerLift {
     int seq = 0;
     int floor = 0;
     bool active = false;
+    double seenAt = 0.0;   // net::Now() of the last "wl" entry for it (stale = peer no longer has it streamed)
 };
 
 struct ChestSnapshot {

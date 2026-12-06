@@ -1623,6 +1623,7 @@ void PeerLiftSet(const std::string& name, int seq, int floor, bool active) {
     p->seq = seq;
     p->floor = floor;
     p->active = active;
+    p->seenAt = net::Now();
 }
 
 // LF.cabinZ: NaN when the read failed (the Lua's nil; 0.0 is a valid Z).
@@ -1700,6 +1701,9 @@ void LiftApply() {
         for (std::size_t i = 0; i < W().liftPeer.size(); ++i) {
             const PeerLift& p = W().liftPeer[i];
             if (gLiftReconciled.Has(p.name)) continue;
+            // Only a floor the host is advertising right now (it has the lift
+            // streamed); an entry from before it streamed out is not evidence.
+            if (net::Now() - p.seenAt > 3.0) continue;
             LiftEntry* e = LiftFind(p.name);
             if (!e || !net::Valid(e->obj) || !e->hasFloor) continue;
             if (p.active || e->active) continue;
@@ -1795,6 +1799,11 @@ void LiftBuild() {
     for (std::size_t i = 0; i < W().lifts.size(); ++i) {
         const LiftEntry& e = W().lifts[i];
         if (!e.hasFloor) continue;
+        // Only lifts streamed in HERE: an unloaded lift's floor is whatever it was
+        // when it streamed out, and the guest's late-stream reconcile would send
+        // its own (current) lift back to that stale floor.  The seq lives on in
+        // the entry and is advertised again as soon as the lift streams back in.
+        if (!net::Valid(e.obj)) continue;
         AppendJsonPart(&parts, &first,
                        net::Fmt("[\"%s\",%d,%d,%d]", e.name.c_str(), e.seq, e.floor,
                                 e.active ? 1 : 0));
