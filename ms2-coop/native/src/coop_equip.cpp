@@ -389,6 +389,7 @@ int ClosePopups() {
             // but there is no reason to add a second way to reach it).
             bool inVp = false;
             if (!CallBool(w, "IsInViewport", &inVp) || !inVp) continue;
+            CallVoid(w, "DeactivateWidget");
             const bool ok = CallVoid(w, "RemoveFromParent");
             net::Log("equip popup: %s %s -> RemoveFromParent=%s", c, ue::GetName(w).c_str(),
                      ok ? "true" : "false");

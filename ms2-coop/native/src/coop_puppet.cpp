@@ -951,6 +951,26 @@ void Boot() {
             net::Log("boot: summon produced nothing");
             net::EnterPhase(Phase::Summon);
         }
+        return;
+    }
+
+    // Recovery: if the puppet actor is destroyed/unloaded while in Phase::Sync
+    // (e.g. after a guest wipe respawn + far teleport without a full world reset),
+    // re-summon it instead of staying invisible (puppet=none) for the rest of the run.
+    if (ph == Phase::Sync && !Valid(P().actor)) {
+        ue::UObject* pawn = net::Pawn();
+        if (Valid(pawn) && net::FullName(pawn).find(kPlayerCharClass) != std::string::npos) {
+            net::Log("puppet lost in Phase::Sync -- re-summoning");
+            P().actor = nullptr;
+            P().mesh = nullptr;
+            P().puppetMesh = nullptr;
+            P().bodyReady = false;
+            P().hidden = true;
+            P().appliedBody.clear();
+            ResetAnimationState();
+            coop::puppet_plus::Reset();
+            net::EnterPhase(Phase::Summon);
+        }
     }
 }
 
@@ -1068,11 +1088,11 @@ bool MeshPosition(ue::UObject* mesh, double* out) {
     return true;
 }
 
-bool SetMeshPosition(ue::UObject* mesh, double pos) {
+bool SetMeshPosition(ue::UObject* mesh, double pos, bool fireNotifies = false) {
     FnCall c(mesh, "SetPosition");
     if (!c.ok()) return false;
     c.Set<float>("InPos", static_cast<float>(pos));
-    c.Set<bool>("bFireNotifies", false);
+    c.Set<bool>("bFireNotifies", fireNotifies);
     return c.Run();
 }
 
@@ -1106,7 +1126,10 @@ bool PlayMontage(const MontageSig& m, double tnow) {
     const bool looping = IsLoopingMontageAsset(m.path);
     if (P().animState != key) {
         if (!PlaySeq(key, seq, looping)) return false;
-        SetMeshPosition(mesh, expected);
+        // Fire early-clip AnimNotifies (weapon swings, dodges, footsteps) when
+        // seeking into the start of a newly triggered montage due to network age.
+        const bool fireEarly = (expected > 0.005 && expected < 0.35);
+        SetMeshPosition(mesh, expected, fireEarly);
         if (P().animKind != "montage") {
             net::Log("puppet action -> %s @%.2f", Basename(m.path).c_str(), expected);
         }

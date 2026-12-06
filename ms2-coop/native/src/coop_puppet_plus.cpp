@@ -85,6 +85,32 @@ void EnableFoley(UObject* pup) {
             }
         }
     }
+    // Also activate any Wwise AkComponent on the puppet so 3D spatialized
+    // movement, weapon swing, and combat AnimNotify_AkEvent sounds play.
+    UObject* akCls = ue::FindObject("/Script/AkAudio.AkComponent");
+    if (!Live(akCls)) akCls = reinterpret_cast<UObject*>(ue::FindClass("AkComponent"));
+    if (Live(akCls)) {
+        if (UFunction* fnGet = ue::FindFunction(pup, "K2_GetComponentsByClass")) {
+            ue::Params p(fnGet);
+            p.Set<UObject*>("ComponentClass", akCls);
+            if (ue::Call(pup, fnGet, p.data())) {
+                ue::TArray<UObject*> arr = p.Get<ue::TArray<UObject*>>("ReturnValue");
+                if (arr.Data && arr.Num > 0) {
+                    const int n = arr.Num < 8 ? arr.Num : 8;
+                    for (int i = 0; i < n; ++i) {
+                        UObject* comp = nullptr;
+                        if (ue::ReadMem(arr.Data + i, &comp, sizeof(comp)) && Live(comp)) {
+                            if (UFunction* fnAct = ue::FindFunction(comp, "Activate")) {
+                                ue::Params a(fnAct);
+                                a.Set<bool>("bReset", false);
+                                ue::Call(comp, fnAct, a.data());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 void TryLinkMotionMatching(UObject* pup) {
