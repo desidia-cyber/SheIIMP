@@ -39,6 +39,10 @@ int g_bcCleansedSynced = 0;
 int g_bcFollowCount = 0;
 Vec3 g_prevPawnLoc;
 bool g_hasPrevPawnLoc = false;
+// The pawn the previous sample was taken from.  A different pawn (level load,
+// save load, respawn) restarts the jump baseline instead of reading the change
+// of map as a portal / fast-travel jump that would teleport the partner.
+ue::ObjRef g_prevPawn;
 
 // --- Cutscene state ---
 int g_cinSeq = 0;
@@ -187,6 +191,10 @@ void SampleLocalBeacon() {
     UObject* pawn = net::Pawn();
     if (!Live(pawn)) return;
     const Vec3 myLoc = net::Loc(pawn);
+    if (g_prevPawn.Get() != pawn) {
+        g_prevPawn = pawn;
+        g_hasPrevPawnLoc = false;
+    }
     const Vec3 prevLoc = g_prevPawnLoc;
     const double jumpDist = g_hasPrevPawnLoc ? Dist(myLoc, prevLoc) : 0.0;
     const bool jumpedFar = jumpDist > 2500.0;
@@ -255,7 +263,7 @@ void SampleLocalBeacon() {
         const bool notifiedJump = recentPortal && jumpDist > 600.0 && !Live(nearestBeacon);
         if (nonBeaconJump || notifiedJump || oneWayDrop) {
             g_portalDst = myLoc;
-            g_portalUntil = nowW + 3.0;
+            g_portalUntil = nowW + 4.0;   // Wall() is whole seconds: 3.0 gave only 2-3 s of repeats
             ++g_portalSeq;
             ++g_portalTx;
             net::Log("[R16-PORTAL] %s portal/drop jump (d=%.0f dz=%.0f notify=%d) -> (%.0f %.0f %.0f)",
@@ -416,13 +424,16 @@ void ApplyPeerBeacon(int seq, const std::string& tail, int st) {
 
 void ApplyPeerPortal(int seq, double x, double y, double z) {
     if (seq <= g_lastPeerPortalSeq) return;
-    g_lastPeerPortalSeq = seq;
     static int s_portalOff = -1;
     if (s_portalOff < 0) s_portalOff = net::FileExists("PORTALSYNC_OFF.txt") ? 1 : 0;
-    if (s_portalOff) return;
+    if (s_portalOff) { g_lastPeerPortalSeq = seq; return; }
     UObject* pawn = net::Pawn();
+    // No pawn yet (loading): leave the seq unconsumed so a repeat inside the
+    // peer's send window still applies.  Dead / dying: consume it (no follow).
+    if (!Live(pawn)) return;
+    g_lastPeerPortalSeq = seq;
     const DeathState& ds = state().death;
-    if (!Live(pawn) || ds.pending || ds.selfAlive == 0) return;
+    if (ds.pending || ds.selfAlive == 0) return;
     const Vec3 cur = net::Loc(pawn);
     const Vec3 dst = {x, y, z};
     const double d = Dist(cur, dst);
@@ -543,7 +554,12 @@ void Reset() {
     g_lastPeerBcSeq = 0;
     g_portalUntil = 0.0;
     g_portalEchoUntil = 0.0;
-    g_lastPeerPortalSeq = 0;
+    // g_lastPeerPortalSeq is NOT reset here: the peer's g_portalSeq survives its
+    // world changes, so a local Reset inside the peer's send window re-applied an
+    // old portal.  PeerRestarted resets it.
+    // A new world means a new baseline: never compare positions across maps.
+    g_hasPrevPawnLoc = false;
+    g_prevPawn = nullptr;
     g_cinTail.clear();
     g_cinActive = 0;
     g_cinSkipVote = 0;

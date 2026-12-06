@@ -46,6 +46,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace coop {
@@ -471,7 +472,11 @@ void SnapshotXInputClean() {
 
 void TickXInputGuardGameThread() {
     if (!g_steamInitAttempted.load(std::memory_order_acquire)) {
-        SnapshotXInputClean();
+        // Pre-Steam (always, in solo / LAN): the snapshot polls XInputGetState on
+        // every slot until a pad shows up, which stalls on empty slots.  Every 5th
+        // guard tick (5 s) is plenty to catch a pad before HOST/JOIN.
+        static unsigned s_preSteamTicks = 0;
+        if ((s_preSteamTicks++ % 5) == 0) SnapshotXInputClean();
         return;
     }
     if (!g_xinputHadPadBeforeSteam.load(std::memory_order_acquire)) return;
@@ -995,6 +1000,19 @@ void RunSteamThread(Config cfg, bool isHost) {
     DWORD lastBeat = GetTickCount();
     DWORD lastRx = GetTickCount();
     SteamNetMsg* msgs[32] = {};
+    // Members we just dropped (timeout / session failed / BYE).  A hung guest can
+    // stay listed in the lobby, and the host's proactive link would re-link it
+    // at once and flap Connected <-> timed out every 20 s.  A member leaves this
+    // list when it sends us anything or asks for a session again.
+    std::unordered_map<uint64_t, DWORD> droppedAt;
+    constexpr DWORD kRelinkCooldownMs = 60000;
+    auto markDropped = [&](uint64_t id) { if (id) droppedAt[id] = GetTickCount(); };
+    auto coolingDown = [&](uint64_t id) {
+        auto it = droppedAt.find(id);
+        if (it == droppedAt.end()) return false;
+        if (GetTickCount() - it->second >= kRelinkCooldownMs) { droppedAt.erase(it); return false; }
+        return true;
+    };
 
     while (!g_stop.load(std::memory_order_relaxed)) {
         if (api.weStarted) api.runCallbacks();
@@ -1011,7 +1029,7 @@ void RunSteamThread(Config cfg, bool isHost) {
             if (isHost && !peerId && mc >= 2) {
                 for (int i = 0; i < mc; ++i) {
                     uint64_t mid = api.lobbyMember(api.mm, lobby, i);
-                    if (mid && mid != me) {
+                    if (mid && mid != me && !coolingDown(mid)) {
                         SteamIdentity si = SteamIdentity::FromId(mid);
                         api.acceptSession(api.msgs, &si);
                         api.sendMsg(api.msgs, &si, "KA", 2, kSendUnreliableNoNagleRestart, kChCtrl);
@@ -1030,6 +1048,7 @@ void RunSteamThread(Config cfg, bool isHost) {
                     if (id != me && isMember(id)) {
                         SteamIdentity si = SteamIdentity::FromId(id);
                         api.acceptSession(api.msgs, &si);
+                        droppedAt.erase(id);   // it asked again: it is alive
                         if (!peerId) {
                             peerId = id;
                             lastRx = GetTickCount();
@@ -1046,6 +1065,7 @@ void RunSteamThread(Config cfg, bool isHost) {
                 for (uint64_t id : failQ) {
                     if (id == peerId) {
                         ms2::Logf("steam: session failed callback for %llu", (unsigned long long)peerId);
+                        markDropped(peerId);
                         peerId = 0;
                         SetStatus(kStateWaiting, "Partner disconnected -- waiting...");
                     }
@@ -1082,13 +1102,16 @@ void RunSteamThread(Config cfg, bool isHost) {
                 if (from && from != me) {
                     if (ch == kChCtrl && m->size == 3 && std::memcmp(m->data, "BYE", 3) == 0) {
                         if (from == peerId) {
+                            markDropped(peerId);
                             peerId = 0;
                             ClearRx();
                             SetStatus(kStateWaiting, "Partner left session");
                         }
                     } else {
+                        droppedAt.erase(from);   // it is talking to us: alive
                         if (!peerId) {
                             peerId = from;
+                            lastRx = GetTickCount();
                             const char* fn = api.friendName(api.friends, peerId);
                             SetStatus(kStateConnected, std::string("Steam P2P linked: ") + (fn ? fn : "Partner"), fn ? fn : "Partner");
                         }
@@ -1110,6 +1133,7 @@ void RunSteamThread(Config cfg, bool isHost) {
         if (peerId && (GetTickCount() - lastRx) > (DWORD)(kSilenceLimitSecs * 1000.0)) {
             ms2::Logf("steam: partner %llu timed out (%.1fs silence)",
                       (unsigned long long)peerId, (GetTickCount() - lastRx) / 1000.0);
+            markDropped(peerId);
             peerId = 0;
             ClearRx();
             SetStatus(kStateWaiting, "Partner timed out -- waiting...");
