@@ -1,4 +1,4 @@
-# ShellMP — Mortal Shell II Co-op Mod (v1.1.9)
+# ShellMP — Mortal Shell II Co-op Mod (v1.1.10)
 
 Native drop-in 2-player co-op mod (`dxgi.dll`) for Mortal Shell II (UE 5.6, Day1 and Nov 2026 builds).
 No UE4SS, no Python, no external relay, no injector. Just drop `dxgi.dll` next to `MortalShell2-Win64-Shipping.exe`, launch the game normally, and press F9 to open the in-game CO-OP menu.
@@ -50,7 +50,7 @@ Both players must update. Then delete `coop\ws_ledger_*.txt` in `<GameDir>\Morta
 
 Settings persist automatically in `MS2Coop-Net.ini` next to `dxgi.dll`.
 
-## Features (v1.1.9)
+## Features (v1.1.10)
 
 - In-DLL Steam P2P & LAN UDP + F9 HUD Menu: Password-keyed Steam lobbies (20,000-round SHA-256) and direct LAN UDP fallback; DX12-safe UE5 HUD rendering.
 - Full Player Puppet, Stance & Appearance Sync: Position, velocity, facing, locomotion, falling/airborne, sidearm ADS aiming stances, active block/guard, Clockwork Scythe stance, montages (including looping story/sitting poses and dialogue emotes), Shell mesh swaps, weapons, masks, clothing, skins, traversal wall-squeeze & sliding/skydive 3D rotation, query-only capsule collision, footstep foley, active Seal & Harden stone-form, animal/object transformations, knocked-out Shell husks, and player clones / ally & Shell summons.

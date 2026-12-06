@@ -1293,7 +1293,7 @@ bool FileExists(const std::string& name) {
 }
 
 // [R13-VERSION] the co-op version both partners must share (bump with the package).
-const char* const kModVersion = "1.1.9";
+const char* const kModVersion = "1.1.10";
 std::string g_verMismatch;
 std::string VersionMismatch() { return g_verMismatch; }
 
@@ -3296,9 +3296,9 @@ void RunCommands() {
         } else if (cmd == "travel") {
             CmdTravel(rest);
         } else if (cmd == "pdtest") {
-            ue::UObject* puppetActor = puppet::Actor();
-            const bool ok = Valid(puppetActor) && combat::SetHealthNorm(puppetActor, 0.9);
-            Log("pdtest: peer body health -> 0.9 (ok=%s)", ok ? "true" : "false");
+            combat::LabPuppetDamage(rest);
+        } else if (cmd == "selfhp") {
+            combat::LabSelfHp(rest);
         } else if (cmd == "aitest") {
             CmdAiTest();
         } else if (cmd == "hp") {

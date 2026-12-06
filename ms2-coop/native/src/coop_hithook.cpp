@@ -378,8 +378,15 @@ void HitDetourBody(void* self, void* targetRaw, void* instigatingASCRaw,
         }
     }
 
+    // [R13-PUPLETHAL] an enemy hit on the puppet: top it up so the hit cannot
+    // kill it here, then measure the hit and send it to the friend ("pd").
+    const bool pupHit = pup && target == pup && state().peer.present &&
+                        !IsLocalPlayerInstigator(causer, instASC) &&
+                        combat::PuppetPreHit(pup);
+
     // Let the game execute the real hit calculation and application first
     orig();
+    if (pupHit) combat::PuppetPostHit();
 
     // Only transmit hits when we are in an active co-op session
     if (!state().peer.present || state().puppet.phase != Phase::Sync) return;

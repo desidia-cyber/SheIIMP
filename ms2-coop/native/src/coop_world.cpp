@@ -211,6 +211,7 @@ StrSet gChestLootDone;
 // LF.primed is `nil` in the Lua; 0.0 cannot express that, so this says whether
 // the world-time value in WorldState::liftPrimed means anything yet.
 bool gLiftPrimed = false;
+StrSet gLiftReconciled;
 
 bool gInited = false;
 
@@ -1622,6 +1623,7 @@ void PeerLiftSet(const std::string& name, int seq, int floor, bool active) {
     p->seq = seq;
     p->floor = floor;
     p->active = active;
+    p->seenAt = net::Now();
 }
 
 // LF.cabinZ: NaN when the read failed (the Lua's nil; 0.0 is a valid Z).
@@ -1649,7 +1651,13 @@ void LiftScan() {
         int seq = 0;
         {
             LiftEntry* cur = LiftFind(name);
-            if (cur) seq = cur->seq;
+            if (cur) {
+                seq = cur->seq;
+                if (cur->obj.Get() != o) {
+                    // Lift re-streamed with a new UObject: allow late-stream floor reconciliation again.
+                    gLiftReconciled.Erase(name);
+                }
+            }
         }
         LiftEnsure(name, o, seq);
         LiftEntry* e = LiftFind(name);
@@ -1686,17 +1694,26 @@ void LiftApply() {
     const double tnow = NowSane();
     if (!gLiftPrimed || tnow - W().liftPrimed < kLiftPrime) return;
 
-    // guest boot: rest on the host's floor
-    if (!W().liftBased && St().local.role != "host") {
-        W().liftBased = true;
+    // guest late-stream sync: reconcile each lift to the host's resting floor
+    // as soon as that lift actually streams in (not just once at boot when
+    // BP_HubLift_C is still unloaded).
+    if (St().local.role != "host") {
         for (std::size_t i = 0; i < W().liftPeer.size(); ++i) {
             const PeerLift& p = W().liftPeer[i];
+            if (gLiftReconciled.Has(p.name)) continue;
+            // Only a floor the host is advertising right now (it has the lift
+            // streamed); an entry from before it streamed out is not evidence.
+            if (net::Now() - p.seenAt > 3.0) continue;
             LiftEntry* e = LiftFind(p.name);
-            if (!e) continue;
-            if (p.active) continue;  // p.active == 0
-            if (e->active) continue;
-            if (e->hasFloor && e->floor == p.floor) continue;
-            W().liftWant.Set(p.name, p.floor);
+            if (!e || !net::Valid(e->obj) || !e->hasFloor) continue;
+            if (p.active || e->active) continue;
+            gLiftReconciled.Add(p.name);
+            W().liftBased = true;
+            if (e->floor != p.floor) {
+                W().liftWant.Set(p.name, p.floor);
+                net::Log("lift %s late-stream sync -> floor %d (was %d)",
+                         p.name.c_str(), p.floor, e->floor);
+            }
         }
     }
 
@@ -1782,6 +1799,11 @@ void LiftBuild() {
     for (std::size_t i = 0; i < W().lifts.size(); ++i) {
         const LiftEntry& e = W().lifts[i];
         if (!e.hasFloor) continue;
+        // Only lifts streamed in HERE: an unloaded lift's floor is whatever it was
+        // when it streamed out, and the guest's late-stream reconcile would send
+        // its own (current) lift back to that stale floor.  The seq lives on in
+        // the entry and is advertised again as soon as the lift streams back in.
+        if (!net::Valid(e.obj)) continue;
         AppendJsonPart(&parts, &first,
                        net::Fmt("[\"%s\",%d,%d,%d]", e.name.c_str(), e.seq, e.floor,
                                 e.active ? 1 : 0));
@@ -3059,6 +3081,7 @@ void Reset() {
     // world-time gates: rt() restarts with the new world, so re-arm them
     W().liftPrimed = 0.0;
     gLiftPrimed = false;
+    gLiftReconciled.Clear();
     W().liftBased = false;
     W().liftWatch = false;
     W().liftWant.Clear();
