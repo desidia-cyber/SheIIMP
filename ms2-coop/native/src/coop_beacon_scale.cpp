@@ -124,6 +124,72 @@ double g_portalEchoUntil = 0.0;
 int    g_portalTx = 0;
 int    g_portalFollow = 0;
 
+// [R18-PORTALFIX] User log 2026-12-06: the detector read every 0.5 s sample of a fast lift
+// ride (BP_HubLift, ~2500-4000 uu per sample) and of a plain fall (2000 uu per sample at
+// terminal speed) as a portal/drop, so the partner was teleported to each mid-air point,
+// fell, and its own fall pulled the first player back -- down to z -158964 through an
+// unstreamed dungeon.  Now:
+//   * a jump only counts when velocity does not explain it and we are not riding a
+//     moving base (a lift);
+//   * a jump is sent only once we have stood at the new spot for 1 s (the game's dungeon
+//     selector bounced the host there and back within a second);
+//   * a fall is sent once, on landing, when the whole drop was > 1200 uu;
+//   * after following the partner we send nothing until we have landed.
+// Kill switch PORTALFIX_OFF.txt = the old per-sample rules.
+bool   g_portalPend = false;
+Vec3   g_portalPendDst = {0, 0, 0};
+double g_portalPendAt = 0.0;
+double g_portalPendD = 0.0;
+double g_portalPendDz = 0.0;
+int    g_portalPendNotify = 0;
+bool   g_fallActive = false;
+double g_fallStartZ = 0.0;
+bool   g_followFalling = false;   // we were just pulled: no sends until we land
+double g_prevSampleAt = 0.0;
+double g_prevRunMove = 0.0;   // last sample's move when not falling (lift/cart run detection)
+int    g_prevMoveMode = -1;   // last sample's MovementMode (a tp hold flips to walking for one tick)
+ue::ObjRef g_prevBaseOwner;
+Vec3   g_prevBaseLoc = {0, 0, 0};
+int    g_portalSkipCont = 0;
+int    g_portalSkipRide = 0;
+int    g_portalSkipBounce = 0;
+
+UObject* PawnMoveComp(UObject* pawn) {
+    UObject* cm = nullptr;
+    if (!ue::Get<UObject*>(pawn, "CharacterMovement", cm) || !Live(cm)) return nullptr;
+    return cm;
+}
+// EMovementMode: 1 walking, 2 navwalking, 3 falling, 4 swimming, 5 flying, 6 custom
+int PawnMoveMode(UObject* pawn) {
+    UObject* cm = PawnMoveComp(pawn);
+    uint8_t v = 0;
+    if (!cm || !ue::Get<uint8_t>(cm, "MovementMode", v)) return -1;
+    return static_cast<int>(v);
+}
+double PawnSpeed(UObject* pawn) {
+    UObject* cm = PawnMoveComp(pawn);
+    ue::FVector v;
+    if (!cm || !ue::Get<ue::FVector>(cm, "Velocity", v)) return 0.0;
+    return std::sqrt(v.X * v.X + v.Y * v.Y + v.Z * v.Z);
+}
+// The component the pawn stands on (ACharacter::GetMovementBase).  The component, not
+// its actor: BP_HubLift_C's cabin moves inside an actor that stays put (rig portal_fix1).
+UObject* PawnBase(UObject* pawn, Vec3* loc) {
+    UFunction* f = ue::FindFunction(pawn, "GetMovementBase");
+    if (!f) return nullptr;
+    ue::Params p(f);
+    if (!ue::Call(pawn, f, p.data())) return nullptr;
+    UObject* comp = p.Get<UObject*>("ReturnValue");
+    if (!Live(comp)) return nullptr;
+    UFunction* g = ue::FindFunction(comp, "K2_GetComponentLocation");
+    if (!g) return nullptr;
+    ue::Params q(g);
+    if (!ue::Call(comp, g, q.data())) return nullptr;
+    const ue::FVector v = q.Get<ue::FVector>("ReturnValue");
+    *loc = Vec3{v.X, v.Y, v.Z};
+    return comp;
+}
+
 bool OnPortalNotifyPre(UObject* self, UFunction*, void*) {
     if (!self) return false;
     const std::string cls = ue::GetClassName(self);
@@ -196,8 +262,47 @@ void SampleLocalBeacon() {
         g_hasPrevPawnLoc = false;
     }
     const Vec3 prevLoc = g_prevPawnLoc;
-    const double jumpDist = g_hasPrevPawnLoc ? Dist(myLoc, prevLoc) : 0.0;
-    const bool jumpedFar = jumpDist > 2500.0;
+    const bool hadPrev = g_hasPrevPawnLoc;
+    const double jumpDist = hadPrev ? Dist(myLoc, prevLoc) : 0.0;
+    static int s_fixOff = -1;
+    if (s_fixOff < 0) s_fixOff = net::FileExists("PORTALFIX_OFF.txt") ? 1 : 0;
+    // [R18-PORTALFIX] is this jump a teleport, or movement the game explains?
+    const double sampleNow = net::Now();
+    double dt = sampleNow - g_prevSampleAt;
+    if (!(dt > 0.05) || dt > 5.0) dt = 0.5;
+    g_prevSampleAt = sampleNow;
+    const int moveMode = PawnMoveMode(pawn);
+    const bool falling = moveMode == 3;
+    const auto standingMode = [](int m) { return m == 1 || m == 2 || m == 4; };
+    // standing now AND last sample: a tp hold that just released reads walking for one tick
+    // and then falls, so one standing sample does not mean "landed" (rig portal_fix4)
+    const bool standing = standingMode(moveMode) && standingMode(g_prevMoveMode);
+    g_prevMoveMode = moveMode;
+    Vec3 baseLoc = {0, 0, 0};
+    UObject* baseOwner = PawnBase(pawn, &baseLoc);
+    bool riding = false;
+    double baseMoved = -1.0;
+    if (baseOwner && g_prevBaseOwner.Get() == baseOwner && jumpDist > 0.0) {
+        baseMoved = Dist(baseLoc, g_prevBaseLoc);
+        riding = baseMoved > 0.5 * jumpDist;   // the floor moved with us
+    }
+    // Rig 2026-12-06 (portal_fix3): BP_HubLift_C moves the pawn directly. Velocity reads 0
+    // and GetMovementBase is null, so the checks above miss it. A ride is a run of big
+    // moves, one per sample; a teleport is one jump that starts from normal movement.
+    const bool runMove = hadPrev && !falling && jumpDist > 1500.0;
+    if (runMove && g_prevRunMove > 1500.0) riding = true;
+    g_prevRunMove = (hadPrev && !falling) ? jumpDist : 0.0;
+    g_prevBaseOwner = baseOwner;
+    g_prevBaseLoc = baseLoc;
+    // velocity covers the move (with slack for a sample that ran late) -> not a teleport
+    const bool continuous = PawnSpeed(pawn) * dt * 1.6 >= jumpDist;
+    const bool teleported = s_fixOff ? (jumpDist > 2500.0)
+                                     : (jumpDist > 2500.0 && !riding && !continuous);
+    if (!s_fixOff && jumpDist > 2500.0 && !teleported) {
+        if (riding) ++g_portalSkipRide;
+        else ++g_portalSkipCont;
+    }
+    const bool jumpedFar = teleported;
     g_prevPawnLoc = myLoc;
     g_hasPrevPawnLoc = true;
 
@@ -256,7 +361,70 @@ void SampleLocalBeacon() {
     // [R16-PORTAL] Bone portals, STH teleports, dungeon teleporters, one-way dives/drops
     static int s_portalOff = -1;
     if (s_portalOff < 0) s_portalOff = net::FileExists("PORTALSYNC_OFF.txt") ? 1 : 0;
-    if (!s_portalOff && ftSender && !afterDeath && nowW >= g_portalEchoUntil) {
+    if (!s_portalOff && !s_fixOff) {
+        // [R18-PORTALFIX] the new rules (see the block comment at g_portalPend)
+        const bool recentPortal = (net::Now() - g_portalNotifyAt) < 2.5;
+        // a follower is held flying (mode 5) for the tp hold and then falls: stay quiet until
+        // it is standing again, or its own landing echoes the drop back (rig portal_fix4)
+        if (g_followFalling && standing && nowW >= g_portalEchoUntil) g_followFalling = false;
+        const bool maySend = ftSender && !afterDeath && nowW >= g_portalEchoUntil && !g_followFalling;
+        // falls: measure the whole drop, send once on landing
+        // A teleport mid-fall (or a pull) starts a new drop: never measure across it.
+        const bool jumpNotMoved = jumpDist > 2500.0 && !continuous && !riding;
+        bool landedDrop = false;
+        double drop = 0.0;
+        if (falling && (!g_fallActive || jumpNotMoved)) {
+            g_fallActive = true;
+            g_fallStartZ = (jumpNotMoved || !hadPrev) ? myLoc.Z : std::max(prevLoc.Z, myLoc.Z);
+        } else if (falling && g_fallActive) {
+            g_fallStartZ = std::max(g_fallStartZ, myLoc.Z);   // a jump arc rises first
+        }
+        if (!falling && g_fallActive && moveMode >= 0) {
+            g_fallActive = false;
+            drop = g_fallStartZ - myLoc.Z;
+            landedDrop = drop > 1200.0 && !jumpNotMoved;
+            if (landedDrop) {
+                net::Log("[R16-PORTAL] %s one-way drop landed (drop=%.0f) at (%.0f %.0f %.0f) -- "
+                         "sent if we are still standing there in 1 s [R18-PORTALFIX]",
+                         state().local.role.c_str(), drop, myLoc.X, myLoc.Y, myLoc.Z);
+            }
+        }
+        // jumps: a teleport we did not ride or run; jumps and landed drops are both sent
+        // only after 1 s at the new spot (a lethal landing or a bounce back is never sent)
+        const bool notifiedJump = recentPortal && jumpDist > 600.0 && !riding && !continuous;
+        if (maySend && !Live(nearestBeacon) && (jumpedFar || notifiedJump || landedDrop)) {
+            if (g_portalPend) ++g_portalSkipBounce;   // jumped again before the last one settled
+            net::Log("[R16-PORTAL] jump d=%.0f held for 1 s (mode=%d speed*dt=%.0f base=%s baseMove=%.0f "
+                     "drop=%d)", landedDrop ? drop : jumpDist, moveMode, PawnSpeed(pawn) * dt,
+                     baseOwner ? ue::GetName(baseOwner).c_str() : "-", baseMoved, landedDrop ? 1 : 0);
+            g_portalPend = true;
+            g_portalPendDst = myLoc;
+            g_portalPendAt = sampleNow;
+            g_portalPendD = landedDrop ? drop : jumpDist;
+            g_portalPendDz = landedDrop ? -drop : myLoc.Z - prevLoc.Z;
+            g_portalPendNotify = recentPortal ? 1 : 0;
+        } else if (g_portalPend) {
+            if (riding && maySend) {
+                g_portalPend = false;   // the "jump" was the first step of a ride
+                net::Log("[R16-PORTAL] jump to (%.0f %.0f %.0f) was a ride (lift/cart), not sent "
+                         "[R18-PORTALFIX]", g_portalPendDst.X, g_portalPendDst.Y, g_portalPendDst.Z);
+            } else if (!maySend || Dist(myLoc, g_portalPendDst) > 1500.0) {
+                g_portalPend = false;   // moved on (a bounce back, a death, a pull): not a destination
+                ++g_portalSkipBounce;
+                net::Log("[R16-PORTAL] jump to (%.0f %.0f %.0f) not kept -- we left it within 1 s "
+                         "[R18-PORTALFIX]", g_portalPendDst.X, g_portalPendDst.Y, g_portalPendDst.Z);
+            } else if (sampleNow - g_portalPendAt >= 1.0 && standing) {   // standing, not held in the air
+                g_portalPend = false;
+                g_portalDst = myLoc;
+                g_portalUntil = nowW + 4.0;
+                ++g_portalSeq;
+                ++g_portalTx;
+                net::Log("[R16-PORTAL] %s portal/drop jump (d=%.0f dz=%.0f notify=%d) -> (%.0f %.0f %.0f)",
+                         state().local.role.c_str(), g_portalPendD, g_portalPendDz, g_portalPendNotify,
+                         myLoc.X, myLoc.Y, myLoc.Z);
+            }
+        }
+    } else if (!s_portalOff && ftSender && !afterDeath && nowW >= g_portalEchoUntil) {
         const bool recentPortal = (net::Now() - g_portalNotifyAt) < 2.5;
         const bool oneWayDrop = (prevLoc.Z - myLoc.Z) > 1200.0 && jumpDist > 1200.0;
         const bool nonBeaconJump = jumpedFar && !Live(nearestBeacon);
@@ -500,6 +668,9 @@ void ApplyPeerPortal(int seq, double x, double y, double z) {
     const double dz = std::fabs(cur.Z - dst.Z);
     if (d > 1500.0 || (d > 600.0 && dz > 400.0)) {
         g_portalEchoUntil = static_cast<double>(net::Wall()) + 4.0;
+        g_followFalling = true;    // [R18-PORTALFIX] our own landing is not a new drop
+        g_portalPend = false;
+        g_fallActive = false;
         puppet::StartTp(pawn, dst.X, dst.Y, dst.Z + 120.0);
         ++g_portalFollow;
         net::Log("[R16-PORTAL] followed peer portal/drop to (%.0f %.0f %.0f) from d=%.0f",
@@ -622,6 +793,12 @@ void Reset() {
     // A new world means a new baseline: never compare positions across maps.
     g_hasPrevPawnLoc = false;
     g_prevPawn = nullptr;
+    g_portalPend = false;      // [R18-PORTALFIX]
+    g_fallActive = false;
+    g_followFalling = false;
+    g_prevBaseOwner = nullptr;
+    g_prevRunMove = 0.0;
+    g_prevMoveMode = -1;
     g_cinTail.clear();
     g_cinActive = 0;
     g_cinSkipVote = 0;
@@ -693,10 +870,10 @@ void OnPeerLine(const std::string& line) {
 }
 
 std::string Status() {
-    return net::Fmt("bscale=%s bc:%d/%d lit:%d unl:%d ptp:%d/%d cin:%d/%d scaled:%d active:%d tkt:%d late:%d/%d\n",
+    return net::Fmt("bscale=%s bc:%d/%d lit:%d unl:%d ptp:%d/%d pskip:%d/%d/%d cin:%d/%d scaled:%d active:%d tkt:%d late:%d/%d\n",
                     state().toggles.beaconScale ? "on" : "off",
                     g_bcCleansedSynced, g_bcFollowCount, g_bcLitSent, g_bcUnlockSynced,
-                    g_portalTx, g_portalFollow,
+                    g_portalTx, g_portalFollow, g_portalSkipRide, g_portalSkipCont, g_portalSkipBounce,
                     g_cinReplayed, g_cinSkipped,
                     g_scaledCount, (int)g_scaled.size(), g_ticketsBoosted ? 1 : 0,
                     (int)g_bcLatePending.size(), g_bcLateLit);
