@@ -1207,14 +1207,18 @@ void OnPeerLine(const std::string& line) {
     }
 }
 
-void Reset() {
-    g_localBody = body::State();
-    g_peerBody = body::State();
+void ResetPuppetBaseline() {
     g_wrotePuppet = false;
     g_wroteNorm = -1.0;
     g_puppetDead = false;
     g_deathClip.clear();
     g_deathRetryAt = 0.0;
+}
+
+void Reset() {
+    g_localBody = body::State();
+    g_peerBody = body::State();
+    ResetPuppetBaseline();
     g_firstReadLogged = false;
 }
 

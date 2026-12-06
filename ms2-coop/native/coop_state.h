@@ -2232,6 +2232,7 @@ double PeerAge();                          // seconds since the peer's last "bh"
 // from the peer's state.  combat::PuppetDamage asks before it treats a drop as
 // damage our world dealt: without it every peer heartbeat came back as a hit.
 bool OwnsPuppetHealth(double hpNorm);
+void ResetPuppetBaseline();
 
 // Baseline normalized health coop_body last wrote to the puppet (or 1.0 if
 // body sync has not written yet).  combat::PuppetDamage measures real hits
@@ -2382,6 +2383,7 @@ void OnPeerLine(const std::string& line);
 std::string Status();
 bool OnCommand(const std::string& cmd, const std::string& rest);
 bool IsHardenFrozen();
+void ClearHardenFreeze();
 } // namespace partb
 
 // ===========================================================================

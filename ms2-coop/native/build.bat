@@ -140,6 +140,14 @@ if errorlevel 1 goto :wire_nocompile
 if errorlevel 1 goto :wire_failed
 
 echo.
+echo Building and running the Steam/portal state-machine test ...
+cl /nologo /EHsc /W3 /O2 /MT /std:c++20 /I"%SRC%" ^
+   "%HERE%tests\test_coop_state_machines.cpp" /Fe:"%OUT%\test_coop_state_machines.exe" /Fo:"%OUT%\\" >"%OUT%\test_coop_state_machines.build.txt" 2>&1
+if errorlevel 1 goto :sm_nocompile
+"%OUT%\test_coop_state_machines.exe"
+if errorlevel 1 goto :sm_failed
+
+echo.
 echo Building and running the AOB self-check ...
 cl /nologo /EHsc /W3 /O2 /MT /std:c++20 /I"%SRC%" ^
    "%HERE%tests\test_scan.cpp" "%SRC%\ms2_ue.cpp" "%SRC%\ms2_log.cpp" ^
@@ -198,6 +206,15 @@ exit /b 1
 
 :wire_failed
 echo BUILD FAILED: the wire parser test failed (see above).
+exit /b 1
+
+:sm_nocompile
+echo BUILD FAILED: tests\test_coop_state_machines.cpp did not compile.
+type "%OUT%\test_coop_state_machines.build.txt"
+exit /b 1
+
+:sm_failed
+echo BUILD FAILED: the Steam/portal state-machine test failed (see above).
 exit /b 1
 
 :scan_noexe

@@ -970,7 +970,7 @@ void PeerRestarted() { g_lastRxSeq = 0; }
 
 void Reset() {
     g_outQueue.clear();
-    g_lastRxSeq = 0;
+    // g_lastRxSeq survives local world Reset: PeerRestarted clears it.
     g_looks.clear();
 }
 

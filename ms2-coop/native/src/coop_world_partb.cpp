@@ -205,6 +205,40 @@ void SampleBossArena() {
     }
 }
 
+int g_lastAppliedQuirk = 0;
+ue::ObjRef g_quirkHiddenBoss;
+
+void UndoBossQuirk(const char* why) {
+    if ((g_lastAppliedQuirk & 1) != 0) {
+        UObject* target = g_quirkHiddenBoss.Get();
+        if (Live(target)) {
+            if (UFunction* fn = ue::FindFunction(target, "SetActorHiddenInGame")) {
+                ue::Params p(fn);
+                p.Set<bool>("bNewHidden", false);
+                ue::Call(target, fn, p.data());
+                net::Log("partb: unhid boss %s (%s)", net::Tail(target).c_str(), why);
+            }
+        }
+    }
+    g_lastAppliedQuirk = 0;
+    g_quirkHiddenBoss = nullptr;
+}
+
+void ClearHardenFreezeImpl(const char* why) {
+    if (g_hardenFrozen) {
+        UObject* mesh = puppet::Mesh();
+        if (Live(mesh)) {
+            if (UFunction* fn = ue::FindFunction(mesh, "SetPlayRate")) {
+                ue::Params p(fn);
+                p.Set<float>("Rate", 1.0f);
+                ue::Call(mesh, fn, p.data());
+                net::Log("partb: puppet Harden UNFREEZE (%s)", why);
+            }
+        }
+        g_hardenFrozen = false;
+    }
+}
+
 void ApplyPeerBossArena(int seq, const std::string& bossTail, double bx, double by, double bz, int quirk) {
     if (seq <= g_lastPeerBsaSeq) return;
     g_lastPeerBsaSeq = seq;
@@ -234,7 +268,6 @@ void ApplyPeerBossArena(int seq, const std::string& bossTail, double bx, double 
     }
 
     // Sync HeadTree underground visibility quirk (hide when underground, unhide when surfacing)
-    static int g_lastAppliedQuirk = 0;
     if ((quirk & 1) != (g_lastAppliedQuirk & 1)) {
         UObject* matchOwner = nullptr;
         UObject* clsFallback = nullptr;
@@ -258,6 +291,7 @@ void ApplyPeerBossArena(int seq, const std::string& bossTail, double bx, double 
                 p.Set<bool>("bNewHidden", (quirk & 1) != 0);
                 ue::Call(target, fn, p.data());
                 g_lastAppliedQuirk = quirk;
+                g_quirkHiddenBoss = (quirk & 1) ? ue::ObjRef(target) : ue::ObjRef();
                 ++g_bossQuirksSynced;
                 net::Log("partb: synced boss underground quirk=%d on %s", quirk & 1, net::Tail(target).c_str());
             }
@@ -1751,15 +1785,20 @@ void Tick2() {
     SampleEnemyAbilitiesAndPosture();
 
     const double now = Mono();
-    // Peer went silent (disconnect / crash / left): restore the enemies we froze
-    // for it.  The clear path only runs from OnPeerLine, which stops with the link.
-    if (!g_peerEabApplied.empty() && g_lastPeerLineAt > 0.0 && now - g_lastPeerLineAt > 3.0) {
-        UndoAllPeerEab("peer silent");
+    // Peer went silent (disconnect / crash / left): restore enemies, Harden freeze, and hidden boss.
+    if (g_lastPeerLineAt > 0.0 && now - g_lastPeerLineAt > 3.0) {
+        if (!g_peerEabApplied.empty()) UndoAllPeerEab("peer silent");
+        if (g_hardenFrozen) ClearHardenFreezeImpl("peer silent");
+        if ((g_lastAppliedQuirk & 1) != 0) UndoBossQuirk("peer silent");
     }
     if (!g_shopPending.empty() && now >= g_shopPendingTryAt) {
         g_shopPendingTryAt = now + 1.0;
         FlushPendingShop();
     }
+}
+
+void ClearHardenFreeze() {
+    ClearHardenFreezeImpl("puppet reset");
 }
 
 void PeerRestarted() {
@@ -1772,33 +1811,33 @@ void PeerRestarted() {
     g_lastRxShopSeq = 0;
     g_lastRxEabEvSeq = 0;
     UndoAllPeerEab("peer restarted");
+    ClearHardenFreezeImpl("peer restarted");
+    UndoBossQuirk("peer restarted");
 }
 
 void Reset() {
     g_bsaBossTail.clear();
     g_bsaQuirk = 0;
-    g_lastPeerBsaSeq = 0;
+    UndoBossQuirk("world reset");
     g_dngList.clear();
     g_dngApplied.clear();
     g_pzlSeen.clear();
     g_movers.clear();
     g_bellEcho.clear();
     g_pzlQ.clear();
-    g_lastRxPzlSeq = 0;
     g_ablName.clear();
     g_ablActive = 0;
-    g_lastPeerAblSeq = 0;
-    g_hardenFrozen = false;
+    ClearHardenFreezeImpl("world reset");
     g_nmState = -1;
-    g_lastPeerNmSeq = 0;
     g_mbUnlocked = 0;
     g_mbGranted = 0;
     g_ufpOpen = 0;
     g_ufpApplied = 0;
     g_shopQ.clear();
-    // g_lastRxShopSeq / g_lastRxEabEvSeq are NOT reset here: the peer's seq
-    // counters survive ITS world changes, so zeroing ours on a level load made a
-    // still-repeating event (3 s) apply a second time.  PeerRestarted resets them.
+    // Peer-side monotonic seqs (g_lastPeerBsaSeq / g_lastRxPzlSeq / g_lastPeerAblSeq /
+    // g_lastPeerNmSeq / g_lastRxShopSeq / g_lastRxEabEvSeq) survive local world Reset:
+    // the peer's seq counters survive ITS world changes, so zeroing ours on a level load
+    // made still-repeating events apply a second time.  PeerRestarted resets them.
     g_eabStates.clear();
     g_eabLabOverride.clear();
     UndoAllPeerEab("world reset");
