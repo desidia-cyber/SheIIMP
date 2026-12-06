@@ -211,6 +211,7 @@ StrSet gChestLootDone;
 // LF.primed is `nil` in the Lua; 0.0 cannot express that, so this says whether
 // the world-time value in WorldState::liftPrimed means anything yet.
 bool gLiftPrimed = false;
+StrSet gLiftReconciled;
 
 bool gInited = false;
 
@@ -1649,7 +1650,13 @@ void LiftScan() {
         int seq = 0;
         {
             LiftEntry* cur = LiftFind(name);
-            if (cur) seq = cur->seq;
+            if (cur) {
+                seq = cur->seq;
+                if (cur->obj.Get() != o) {
+                    // Lift re-streamed with a new UObject: allow late-stream floor reconciliation again.
+                    gLiftReconciled.Erase(name);
+                }
+            }
         }
         LiftEnsure(name, o, seq);
         LiftEntry* e = LiftFind(name);
@@ -1686,17 +1693,23 @@ void LiftApply() {
     const double tnow = NowSane();
     if (!gLiftPrimed || tnow - W().liftPrimed < kLiftPrime) return;
 
-    // guest boot: rest on the host's floor
-    if (!W().liftBased && St().local.role != "host") {
-        W().liftBased = true;
+    // guest late-stream sync: reconcile each lift to the host's resting floor
+    // as soon as that lift actually streams in (not just once at boot when
+    // BP_HubLift_C is still unloaded).
+    if (St().local.role != "host") {
         for (std::size_t i = 0; i < W().liftPeer.size(); ++i) {
             const PeerLift& p = W().liftPeer[i];
+            if (gLiftReconciled.Has(p.name)) continue;
             LiftEntry* e = LiftFind(p.name);
-            if (!e) continue;
-            if (p.active) continue;  // p.active == 0
-            if (e->active) continue;
-            if (e->hasFloor && e->floor == p.floor) continue;
-            W().liftWant.Set(p.name, p.floor);
+            if (!e || !net::Valid(e->obj) || !e->hasFloor) continue;
+            if (p.active || e->active) continue;
+            gLiftReconciled.Add(p.name);
+            W().liftBased = true;
+            if (e->floor != p.floor) {
+                W().liftWant.Set(p.name, p.floor);
+                net::Log("lift %s late-stream sync -> floor %d (was %d)",
+                         p.name.c_str(), p.floor, e->floor);
+            }
         }
     }
 
@@ -3059,6 +3072,7 @@ void Reset() {
     // world-time gates: rt() restarts with the new world, so re-arm them
     W().liftPrimed = 0.0;
     gLiftPrimed = false;
+    gLiftReconciled.Clear();
     W().liftBased = false;
     W().liftWatch = false;
     W().liftWant.Clear();

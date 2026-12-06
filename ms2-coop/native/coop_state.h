@@ -2225,6 +2225,12 @@ double PeerAge();                          // seconds since the peer's last "bh"
 // damage our world dealt: without it every peer heartbeat came back as a hit.
 bool OwnsPuppetHealth(double hpNorm);
 
+// Baseline normalized health coop_body last wrote to the puppet (or 1.0 if
+// body sync has not written yet).  combat::PuppetDamage measures real hits
+// against this baseline instead of 1.0 so an already-injured peer is never
+// charged (1.0 - hp) for its own missing health.
+double PuppetBaselineHealth();
+
 // True while the peer is dead (ds >= 1) and the death clip owns the puppet mesh;
 // coop_puppet's UpdateAnimation must not play locomotion over it.
 bool PuppetDead();

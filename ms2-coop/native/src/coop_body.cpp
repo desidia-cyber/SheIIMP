@@ -935,14 +935,17 @@ void WritePuppetBody() {
     const double shp = shpMax > 0.0 ? std::min(g_peerBody.shp, shpMax) : 0.0;
 
     // Write the MAX first: the game's own UI divides by it, and a write of the
-    // current value against a stale max shows the wrong bar.
-    bool ok = AttrWrite(set, "MaxHealth", hpMax);
-    ok = AttrWrite(set, "Health", hp) && ok;
+    // current value against a stale max shows the wrong bar.  Keep hpOk
+    // independent of ShellHealth so a missing/failed ShellHealth write never
+    // leaves g_wroteNorm stale after Health was already written (otherwise
+    // combat::PuppetDamage would echo the peer's own HP loss back via "pd").
+    bool hpOk = AttrWrite(set, "MaxHealth", hpMax);
+    hpOk = AttrWrite(set, "Health", hp) && hpOk;
     if (shpMax > 0.0) {
-        ok = AttrWrite(set, "MaxShellHealth", shpMax) && ok;
-        ok = AttrWrite(set, "ShellHealth", shp) && ok;
+        AttrWrite(set, "MaxShellHealth", shpMax);
+        AttrWrite(set, "ShellHealth", shp);
     }
-    if (!ok) return;
+    if (!hpOk) return;
 
     // Remember what the game now reports as OUR write, normalized, because
     // combat::PuppetDamage compares HealthNorm() against this.
@@ -1238,6 +1241,11 @@ bool OwnsPuppetHealth(double hpNorm) {
     if (!g_wrotePuppet) return false;
     if (g_wroteNorm < 0.0) return false;
     return std::fabs(hpNorm - g_wroteNorm) <= 0.015;
+}
+
+double PuppetBaselineHealth() {
+    if (g_wrotePuppet && g_wroteNorm >= 0.0) return g_wroteNorm;
+    return 1.0;
 }
 
 bool PuppetDead() { return g_puppetDead; }

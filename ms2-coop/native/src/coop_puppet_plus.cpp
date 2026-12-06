@@ -62,7 +62,9 @@ void ConfigureCapsule(UObject* pup) {
 void EnableFoley(UObject* pup) {
     if (!Live(pup)) return;
     // Activate SpartaCharacterFoleyComponent if present on the puppet
-    UObject* foleyCls = net::EngineClass("SpartaCharacterFoleyComponent");
+    // (native class lives in /Script/Sparta, not /Script/Engine).
+    UObject* foleyCls = ue::FindObject("/Script/Sparta.SpartaCharacterFoleyComponent");
+    if (!Live(foleyCls)) foleyCls = reinterpret_cast<UObject*>(ue::FindClass("SpartaCharacterFoleyComponent"));
     if (Live(foleyCls)) {
         if (UFunction* fnGet = ue::FindFunction(pup, "K2_GetComponentsByClass")) {
             ue::Params p(fnGet);
